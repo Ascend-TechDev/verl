@@ -14,6 +14,12 @@ from enum import Enum
 
 import torch
 
+from verl.utils.qat.mxfp4_fouroversix import (
+    ALGORITHM_VERSION,
+    normalize_mxfp4_scale_metric,
+    quantize_fouroversix,
+    validate_fouroversix_options,
+)
 from verl.utils.qat.mxfp_debug import warn_once
 
 MXFP_GROUP_SIZE = 32
@@ -82,6 +88,7 @@ _MXFP4_SCALE_ALIASES = {
     "1": "tfs",
     "cx": "cx",
     "2": "cx",
+    "fouroversix": "fouroversix",
 }
 
 
@@ -96,12 +103,16 @@ def normalize_mxfp4_scale_alg(scale_alg: str) -> str:
     try:
         return _MXFP4_SCALE_ALIASES[key]
     except KeyError as exc:
-        raise ValueError(f"Unsupported MXFP4 scale algorithm {scale_alg!r}; expected standard, tfs, or cx") from exc
+        raise ValueError(
+            f"Unsupported MXFP4 scale algorithm {scale_alg!r}; expected standard, tfs, cx, or fouroversix"
+        ) from exc
 
 
 def _mxfp4_shared_scale(amax: torch.Tensor, scale_alg: str) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the shared exponent and real scale factor for each 32-value block."""
     scale_alg = normalize_mxfp4_scale_alg(scale_alg)
+    if scale_alg == "fouroversix":
+        raise ValueError("FourOverSix scale selection requires complete block values, not only amax")
     safe_amax = torch.where(amax == 0, torch.ones_like(amax), amax)
     if scale_alg == "standard":
         shared_exp = torch.floor(torch.log2(safe_amax)) - MXFP4_EMAX
@@ -225,10 +236,18 @@ def quantize_mxfp4(
     quant_backend: str = "torch",
     rounding_mode: str = "rint",
     scale_alg: str = "standard",
+    scale_metric: str = "mse",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _check_tensor(tensor)
     if normalize_quant_backend(quant_backend) != "torch":
         raise ValueError("MXFP4 QAT requires quant_backend='torch'")
+    scale_alg = normalize_mxfp4_scale_alg(scale_alg)
+    scale_metric = normalize_mxfp4_scale_metric(scale_metric)
+    if scale_alg == "fouroversix":
+        validate_fouroversix_options(quant_backend, rounding_mode)
+        blocks = tensor.float().reshape(tensor.shape[0], tensor.shape[1] // MXFP_GROUP_SIZE, MXFP_GROUP_SIZE)
+        payload, scale = quantize_fouroversix(blocks, scale_metric)
+        return payload.reshape_as(tensor), scale
     blocks = tensor.to(torch.float32).reshape(tensor.shape[0], -1, MXFP_GROUP_SIZE)
     amax = blocks.abs().amax(dim=-1)
     shared_exp, scale_factor = _mxfp4_shared_scale(amax, scale_alg)
@@ -305,20 +324,31 @@ def fake_quantize(
     quant_backend: str = "torch",
     rounding_mode: str = "rint",
     mxfp4_scale_alg: str = "standard",
+    mxfp4_scale_metric: str = "mse",
     mxfp4_mbs_enable: bool = False,
 ) -> torch.Tensor:
     """Return the QDQ value; callers provide the STE boundary."""
     warn_once(
-        ("qdq", fmt, quant_backend, rounding_mode, mxfp4_scale_alg, mxfp4_mbs_enable),
-        "MXFP QDQ executed: format=%s backend=%s rounding=%s mxfp4_scale_alg=%s mxfp4_mbs=%s",
+        ("qdq", fmt, quant_backend, rounding_mode, mxfp4_scale_alg, mxfp4_scale_metric, mxfp4_mbs_enable),
+        "MXFP QDQ executed: format=%s backend=%s rounding=%s mxfp4_scale_alg=%s "
+        "mxfp4_scale_metric=%s metric_active=%s mxfp4_mbs=%s algorithm_version=%s quantizer_module=%s",
         fmt,
         quant_backend,
         rounding_mode,
         mxfp4_scale_alg,
+        mxfp4_scale_metric,
+        fmt == "mxfp4" and normalize_mxfp4_scale_alg(mxfp4_scale_alg) == "fouroversix",
         mxfp4_mbs_enable,
+        ALGORITHM_VERSION
+        if fmt == "mxfp4" and normalize_mxfp4_scale_alg(mxfp4_scale_alg) == "fouroversix"
+        else "legacy",
+        __file__,
     )
     original_shape = tensor.shape
     original_dtype = tensor.dtype
+    if fmt == "mxfp4" and normalize_mxfp4_scale_alg(mxfp4_scale_alg) == "fouroversix":
+        if tensor.shape[-1] % MXFP_GROUP_SIZE:
+            raise ValueError("MXFP4 FourOverSix requires the quantized axis divisible by 32; padding is unsupported")
     mbs_correction = None
     if mxfp4_mbs_enable:
         if fmt != "mxfp4":
@@ -336,6 +366,7 @@ def fake_quantize(
             quant_backend=quant_backend,
             rounding_mode=rounding_mode,
             scale_alg=mxfp4_scale_alg,
+            scale_metric=mxfp4_scale_metric,
         )
         result = dequantize_mxfp4(payload, scale, original_dtype, scale_alg=mxfp4_scale_alg)
     elif fmt == "mxfp8":

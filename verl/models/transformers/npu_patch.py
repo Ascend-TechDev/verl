@@ -34,6 +34,7 @@ from transformers.utils import logging
 from verl.utils.qat.mxfp_moe import (
     get_mxfp_expert_qat_runtime_config,
     mxfp_grouped_matmul,
+    observe_mxfp_moe_input,
     prepare_mxfp_fprop_input,
 )
 
@@ -243,6 +244,8 @@ def _qwen3_sparse_moe_routed_forward_npu(self, hidden_states: torch.Tensor):
             num_experts,
         )
 
+    observe_mxfp_moe_input(self, "up_proj", permuted_tokens, w1, tokens_per_expert)
+    observe_mxfp_moe_input(self, "gate_proj", permuted_tokens, w2, tokens_per_expert)
     mxfp_qat_config = get_mxfp_expert_qat_runtime_config(self)
     if mxfp_qat_config is not None:
         permuted_tokens_fprop = prepare_mxfp_fprop_input(
@@ -268,6 +271,7 @@ def _qwen3_sparse_moe_routed_forward_npu(self, hidden_states: torch.Tensor):
         up_res = NPUGmmFunction.apply(permuted_tokens, w1, tokens_per_expert)
         gate_res = NPUGmmFunction.apply(permuted_tokens, w2, tokens_per_expert)
     act_res = torch_npu.npu_swiglu(torch.cat([gate_res, up_res], dim=-1))
+    observe_mxfp_moe_input(self, "down_proj", act_res, w3, tokens_per_expert)
     if mxfp_qat_config is not None:
         act_res_fprop = prepare_mxfp_fprop_input(act_res, mxfp_qat_config, probe_module_names=("down_proj",))
         down_res = mxfp_grouped_matmul(

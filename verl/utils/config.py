@@ -85,6 +85,12 @@ def validate_config(
     """
     # number of GPUs total
     n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
+    actor_qat = OmegaConf.select(config, "actor_rollout_ref.actor.fsdp_config.qat", default={}) or {}
+    rollout_qat = OmegaConf.select(config, "actor_rollout_ref.rollout.qat", default={}) or {}
+    if any(str(qat.get("mxfp4_scale_alg", "")).strip().lower() == "fouroversix" for qat in (actor_qat, rollout_qat)):
+        from verl.utils.qat.vllm_ascend import validate_fouroversix_actor_rollout
+
+        validate_fouroversix_actor_rollout(actor_qat, config.actor_rollout_ref.rollout)
 
     if (
         config.actor_rollout_ref.actor.strategy in ("fsdp", "fsdp2")

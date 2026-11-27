@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
+from dataclasses import fields
 from typing import Any
 
 from verl.utils.qat.mxfp_linear import MXFPQATConfig
@@ -50,11 +51,24 @@ def _as_dict(value: Any) -> Mapping:
 def mxfp_qat_config_to_vllm_ascend_env(config: Mapping[str, Any]) -> dict[str, str]:
     """Translate verl's MXFP QAT settings to vLLM-Ascend's environment contract."""
     config = _as_dict(config)
+    allowed = {field.name for field in fields(MXFPQATConfig)} | {
+        "_target_",
+        "enable",
+        "ignore_patterns",
+        "activation_observer",
+        "quantization_config_path",
+        "fallback_layers",
+        "experts",
+        "probe_quant_error_first_step_only",
+    }
+    if unknown := config.keys() - allowed:
+        raise ValueError(f"Unknown MXFP rollout QAT configuration fields: {sorted(unknown)}")
     mode = normalize_mxfp_mode(config.get("mode", MXFPMode.W8A8.value))
     group_size = int(config.get("group_size", 32))
     quant_backend = str(config.get("quant_backend", "npu")).lower()
     rounding_mode = normalize_rounding_mode(config.get("rounding_mode", "rint"))
     mxfp4_scale_alg = str(config.get("mxfp4_scale_alg", "standard"))
+    mxfp4_scale_metric = str(config.get("mxfp4_scale_metric", "mse"))
     mxfp4_mbs_enable = bool(config.get("mxfp4_mbs_enable", False))
     if quant_backend == "npu" and rounding_mode in {"random", "hash"}:
         raise ValueError("MXFP8 stochastic rounding requires quant_backend='torch'")
@@ -71,6 +85,7 @@ def mxfp_qat_config_to_vllm_ascend_env(config: Mapping[str, Any]) -> dict[str, s
         quant_backend=quant_backend,
         rounding_mode=rounding_mode,
         mxfp4_scale_alg=mxfp4_scale_alg,
+        mxfp4_scale_metric=mxfp4_scale_metric,
         mxfp4_mbs_enable=mxfp4_mbs_enable,
         fake_quant_targets=tuple(fake_quant_targets),
         rotation_enable=rotation_enable,
@@ -90,6 +105,8 @@ def mxfp_qat_config_to_vllm_ascend_env(config: Mapping[str, Any]) -> dict[str, s
             ]
         )
     fallback_layers = config.get("fallback_layers")
+    if qat_config.mxfp4_scale_alg == "fouroversix" and fallback_layers:
+        raise ValueError("FourOverSix currently requires empty fallback_layers on both actor and rollout")
     if fallback_layers is None:
         fallback_layers_env = ""
     elif isinstance(fallback_layers, str):
@@ -103,6 +120,7 @@ def mxfp_qat_config_to_vllm_ascend_env(config: Mapping[str, Any]) -> dict[str, s
         "VLLM_ASCEND_QAT_MXFP8_QUANT_BACKEND": qat_config.quant_backend,
         "VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE": qat_config.rounding_mode,
         "VLLM_ASCEND_QAT_MXFP4_SCALE_ALG": qat_config.mxfp4_scale_alg,
+        "VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC": qat_config.mxfp4_scale_metric,
         "VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE": str(qat_config.mxfp4_mbs_enable).lower(),
         "VLLM_ASCEND_QAT_MXFP8_GROUP_SIZE": str(qat_config.group_size),
         "VLLM_ASCEND_QAT_MXFP8_FAKE_QUANT_TARGETS": json.dumps(
@@ -118,3 +136,31 @@ def mxfp_qat_config_to_vllm_ascend_env(config: Mapping[str, Any]) -> dict[str, s
         "VLLM_ASCEND_QAT_MXFP8_IGNORE_PATTERNS": json.dumps(ignore_patterns),
         "VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS": fallback_layers_env,
     }
+
+
+def validate_fouroversix_actor_rollout(actor_config: Mapping, rollout_config: Mapping) -> None:
+    """Fail before workers start if a C01 experiment would quantize two policies differently."""
+    actor = _as_dict(actor_config)
+    rollout = _as_dict(rollout_config)
+    rollout_qat = _as_dict(rollout.get("qat"))
+    if not any(str(cfg.get("mxfp4_scale_alg", "")).strip().lower() == "fouroversix" for cfg in (actor, rollout_qat)):
+        return
+    if not actor.get("enable", False) or not rollout.get("qat_fake_quant", False):
+        raise ValueError("FourOverSix paired training requires actor QAT and rollout.qat_fake_quant=True")
+    if actor.get("probe_quant_error", False) and actor.get("probe_quant_error_use_high_precision", True):
+        raise ValueError("FourOverSix paired training cannot bypass actor QDQ with a high-precision probe")
+    actor_env = mxfp_qat_config_to_vllm_ascend_env(actor)
+    rollout_env = mxfp_qat_config_to_vllm_ascend_env(rollout_qat)
+    ignored_keys = {
+        "VLLM_ASCEND_QAT_MXFP8_FAKE_QUANT_TARGETS",
+        "VLLM_ASCEND_QAT_MXFP8_ROTATION_TARGETS",
+    }
+    for key in actor_env.keys() - ignored_keys:
+        left, right = actor_env[key], rollout_env[key]
+        if key == "VLLM_ASCEND_QAT_MXFP8_IGNORE_PATTERNS":
+            left, right = sorted(json.loads(left)), sorted(json.loads(right))
+        if left != right:
+            raise ValueError(f"FourOverSix actor/rollout configuration mismatch: {key}: {left!r} != {right!r}")
+    for env in (actor_env, rollout_env):
+        if "fprop" not in json.loads(env["VLLM_ASCEND_QAT_MXFP8_FAKE_QUANT_TARGETS"]):
+            raise ValueError("FourOverSix paired training requires Fprop quantization on both sides")

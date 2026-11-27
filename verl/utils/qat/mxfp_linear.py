@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from verl.utils.qat.mxfp4_fouroversix import normalize_mxfp4_scale_metric, validate_fouroversix_options
 from verl.utils.qat.mxfp_debug import warn_once
 from verl.utils.qat.mxfp_probe import quantize_with_probe
 from verl.utils.qat.mxfp_quant import MXFPMode, normalize_mxfp4_scale_alg, normalize_mxfp_mode
@@ -55,6 +56,7 @@ class MXFPQATConfig:
     quant_backend: str = "npu"
     rounding_mode: str = "rint"
     mxfp4_scale_alg: str = "standard"
+    mxfp4_scale_metric: str = field(default="mse", kw_only=True)
     mxfp4_mbs_enable: bool = False
     fake_quant_targets: tuple[str, ...] = ("fprop",)
     backward_reduction_axis_fake_quant: bool = True
@@ -72,6 +74,7 @@ class MXFPQATConfig:
         object.__setattr__(self, "mode", mode.value)
         object.__setattr__(self, "quant_backend", str(self.quant_backend).lower())
         object.__setattr__(self, "mxfp4_scale_alg", normalize_mxfp4_scale_alg(self.mxfp4_scale_alg))
+        object.__setattr__(self, "mxfp4_scale_metric", normalize_mxfp4_scale_metric(self.mxfp4_scale_metric))
         object.__setattr__(self, "mxfp4_mbs_enable", bool(self.mxfp4_mbs_enable))
         if self.group_size != 32:
             raise ValueError(f"MXFP QAT requires group_size=32, got {self.group_size}")
@@ -81,6 +84,10 @@ class MXFPQATConfig:
             raise ValueError("MXFP4 MBS requires an MXFP4 QAT mode")
         if self.mxfp4_mbs_enable and self.mxfp4_scale_alg != "standard":
             raise ValueError("MXFP4 MBS currently requires mxfp4_scale_alg='standard'")
+        if self.mxfp4_scale_alg == "fouroversix":
+            if mode != MXFPMode.W4A8 or self.rotation_enable:
+                raise ValueError("MXFP4 FourOverSix currently requires W4A8 with rotation disabled")
+            validate_fouroversix_options(self.quant_backend, self.rounding_mode)
         if self.quant_backend not in ("torch", "npu"):
             raise ValueError(f"Unsupported MXFP quant backend {self.quant_backend!r}")
         object.__setattr__(self, "fake_quant_targets", _normalize_targets(self.fake_quant_targets))

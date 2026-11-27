@@ -41,6 +41,7 @@ class QATConfig(BaseConfig):
     quant_backend: str = "npu"
     rounding_mode: str = "rint"
     mxfp4_scale_alg: str = "standard"
+    mxfp4_scale_metric: str = field(default="mse", kw_only=True)
     mxfp4_mbs_enable: bool = False
     fake_quant_targets: list[str] = field(default_factory=lambda: ["Fprop"])
     backward_reduction_axis_fake_quant: bool = False
@@ -120,6 +121,8 @@ def apply_qat(
         mxfp_mode = None
 
     if mxfp_mode is not None:
+        if str(config.mxfp4_scale_alg).strip().lower() == "fouroversix" and config.fallback_layers:
+            raise ValueError("FourOverSix currently requires empty fallback_layers; actor fallback is not implemented")
         if config.probe_quant_error:
             if not config.probe_quant_error_output_path:
                 raise ValueError("probe_quant_error_output_path is required when probe_quant_error=True")
@@ -141,6 +144,7 @@ def apply_qat(
             quant_backend=config.quant_backend,
             rounding_mode=config.rounding_mode,
             mxfp4_scale_alg=config.mxfp4_scale_alg,
+            mxfp4_scale_metric=config.mxfp4_scale_metric,
             mxfp4_mbs_enable=config.mxfp4_mbs_enable,
             fake_quant_targets=config.fake_quant_targets,
             backward_reduction_axis_fake_quant=config.backward_reduction_axis_fake_quant,
@@ -157,7 +161,13 @@ def apply_qat(
             experts_enabled = bool(experts_config.get("enable", False))
         else:
             experts_enabled = bool(getattr(experts_config, "enable", False))
-        moe_count = attach_mxfp_expert_qat(model, mxfp_config) if experts_enabled else 0
+        moe_count = (
+            attach_mxfp_expert_qat(
+                model, mxfp_config, is_ignored=lambda name: _matches_ignore_patterns(name, config.ignore_patterns)
+            )
+            if experts_enabled
+            else 0
+        )
         modules_to_replace = [
             (name, module)
             for name, module in model.named_modules()
@@ -190,11 +200,13 @@ def apply_qat(
                 tuple(config.rotation_targets),
                 config.rotation_enable,
                 config.mxfp4_scale_alg,
+                config.mxfp4_scale_metric,
                 config.mxfp4_mbs_enable,
                 experts_enabled,
             ),
             "FSDP2 MXFP QAT configured: mode=%s dense_linear=%d moe_blocks=%d experts=%s "
-            "fprop=%s dgrad=%s wgrad=%s rotation=%s rotation_targets=%s mxfp4_scale_alg=%s mxfp4_mbs=%s "
+            "fprop=%s dgrad=%s wgrad=%s rotation=%s rotation_targets=%s mxfp4_scale_alg=%s "
+            "mxfp4_scale_metric=%s metric_active=%s mxfp4_mbs=%s "
             "backward_axis_cache=%s",
             mxfp_mode.value,
             len(modules_to_replace),
@@ -206,6 +218,8 @@ def apply_qat(
             mxfp_config.rotation.enable,
             mxfp_config.rotation.targets,
             mxfp_config.mxfp4_scale_alg,
+            mxfp_config.mxfp4_scale_metric,
+            mxfp_config.mxfp4_scale_alg == "fouroversix",
             mxfp_config.mxfp4_mbs_enable,
             mxfp_config.backward_reduction_axis_fake_quant,
         )
