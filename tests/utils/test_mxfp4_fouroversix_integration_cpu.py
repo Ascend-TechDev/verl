@@ -7,11 +7,13 @@
 """FourOverSix wiring, STE and axis contract tests."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
 import torch
 from omegaconf import OmegaConf
+from torch.utils.checkpoint import checkpoint
 
 from verl.utils.qat import QATConfig, apply_qat
 from verl.utils.qat.mxfp_linear import MXFPQATConfig, MXFPQATLinear
@@ -49,7 +51,7 @@ def test_dense_forward_metric_and_master_parameter_identity(metric, expected):
 
 @pytest.mark.parametrize("metric", ["mse", "mae"])
 @pytest.mark.parametrize("cache_backward", [False, True])
-def test_dense_actual_sequential_dgrad_wgrad_and_update(metric, cache_backward):
+def test_dense_independent_master_dgrad_raw_wgrad_and_update(metric, cache_backward):
     torch.manual_seed(46)
     source = torch.nn.Linear(32, 64, bias=False)
     config = _config(
@@ -64,16 +66,65 @@ def test_dense_actual_sequential_dgrad_wgrad_and_update(metric, cache_backward):
 
     w = fake_quantize(master, "mxfp4", mxfp4_scale_alg="fouroversix", mxfp4_scale_metric=metric)
     a = fake_quantize(x.detach(), "mxfp8")
-    wd = fake_quantize(w.T, "mxfp4", mxfp4_scale_alg="fouroversix", mxfp4_scale_metric=metric).T
+    wd = fake_quantize(master.T, "mxfp4", mxfp4_scale_alg="fouroversix", mxfp4_scale_metric=metric).T
     torch.testing.assert_close(output, a @ w.T)
     torch.testing.assert_close(x.grad, fake_quantize(grad, "mxfp8") @ wd)
-    torch.testing.assert_close(layer.weight.grad, fake_quantize(grad.T, "mxfp8") @ fake_quantize(a.T, "mxfp8").T)
+    torch.testing.assert_close(
+        layer.weight.grad, fake_quantize(grad.T, "mxfp8") @ fake_quantize(x.detach().T, "mxfp8").T
+    )
     optimizer = torch.optim.SGD(layer.parameters(), lr=0.01)
     optimizer.step()
     assert not torch.equal(layer.weight, master)
     new_master = layer.weight.detach().clone()
     layer(x.detach())
     torch.testing.assert_close(layer.weight, new_master)
+
+
+@pytest.mark.parametrize("metric", ["mse", "mae"])
+@pytest.mark.parametrize("reentrant", [None, False, True])
+def test_c01_probe_captures_independent_backward_across_threads_and_checkpoint(
+    tmp_path, monkeypatch, metric, reentrant
+):
+    from verl.utils.qat import mxfp_probe
+
+    torch.manual_seed(84)
+    path = tmp_path / "c01-probe.json"
+    probe = mxfp_probe.MXFPQuantErrorProbe(path)
+    monkeypatch.setattr(mxfp_probe, "_PROBE", probe)
+    config = _config(
+        metric,
+        fake_quant_targets=("fprop", "dgrad", "wgrad"),
+        layer_name="model.layers.0.self_attn.q_proj",
+        probe_quant_error=True,
+        probe_quant_error_use_high_precision=False,
+    )
+    layer = MXFPQATLinear(32, 64, False, config)
+    x = torch.randn(64, 32, requires_grad=True)
+    grad = torch.randn(64, 64)
+    step = mxfp_probe.begin_quant_error_probe_step(path, 1)
+    output = layer(x) if reentrant is None else checkpoint(layer, x, use_reentrant=reentrant)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(output.backward, grad).result()
+        executor.submit(mxfp_probe.finish_quant_error_probe_step, step).result()
+    assert not probe.active
+    records = {(r["target"], r["operand"]): r for r in json.loads(path.read_text(encoding="utf-8"))["records"]}
+    sources = {
+        ("fprop", "activation"): x.detach(),
+        ("fprop", "weight"): layer.weight.detach(),
+        ("dgrad", "weight"): layer.weight.detach().T,
+        ("dgrad", "grad_output"): grad,
+        ("wgrad", "activation"): x.detach().T,
+        ("wgrad", "grad_output"): grad.T,
+    }
+    assert records.keys() == sources.keys()
+    for key, source in sources.items():
+        fmt = "mxfp4" if key[1] == "weight" else "mxfp8"
+        restored = fake_quantize(source, fmt, mxfp4_scale_alg="fouroversix", mxfp4_scale_metric=metric)
+        expected = (restored - source).square().mean().item()
+        assert records[key]["mse"] == pytest.approx(expected, rel=1e-5)
+        assert records[key]["count"] == source.numel()
+        assert records[key]["quantization"]["scale_metric"] == metric
+        assert records[key]["quantization"]["scale_alg"] == "fouroversix"
 
 
 @pytest.mark.parametrize("metric", ["mse", "mae"])

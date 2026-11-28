@@ -44,8 +44,11 @@ A failed device assertion is fatal to that run; do not reuse its context.
 
 - Pure numerical core: verl/utils/qat/mxfp4_fouroversix.py.
 - Existing QDQ/config/probe/dense/MoE adapters carry the selected metric.
-- Dense DGRAD preserves the baseline sequential QDQ input.
-- MoE DGRAD still starts independently from master weights.
+- Dense and MoE DGRAD start independently from pre-QDQ master weights,
+  following the lab backward-operand fix merged on 2026-11-28.
+- Dense WGRAD activation operands start from the original input, independently
+  of FPROP QDQ. Backward transforms run on demand; the old cache flag is accepted
+  for configuration compatibility and no longer selects a forward-time cache.
 - WGRAD remains an A8/gradient path, without converting dW to FP4.
 - Rollout retains its existing in-place cache and invalidate/refresh lifecycle.
 - Offline statistics, I/O and model-scoped capture are outside the numerical core.
@@ -114,7 +117,7 @@ Prompt/response limits default to 512/512; truncation and EOS handling are recor
 python -m examples.mxfp4_fouroversix.scan_weights \
   --checkpoint /models/Qwen3-30B-A3B --output /runs/c01/e1 \
   --targets /runs/c01/actual_target_names.json --chunk-blocks 32768 \
-  --axes fprop dgrad_master --sequential-dgrad
+  --axes fprop dgrad_master
 ~~~
 
 targets is a JSON array of exact checkpoint parameter names verified against
@@ -122,7 +125,10 @@ the actual runtime target modules. Without it, selection is exploratory
 shape/regex discovery, clearly labeled in manifest.json.
 Rank-3 weights require explicit --expert-layout ENK or EKN; the layout is
 never inferred from dimensions. Shards and individual experts are streamed.
-Dense sequential DGRAD is a separate diagnostic with arm-specific inputs.
+The dgrad_master axis now matches the independent Dense and MoE backward
+weight source. Optional --sequential-dgrad reproduces the old Dense double-QDQ
+recipe only as a historical diagnostic with arm-specific inputs; it is not the
+current training path and must not be pooled with dgrad_master.
 
 coverage.json lists exclusions and unsupported entries. The run fails on
 incomplete comparison unless explicitly allowed; non-finite master weights

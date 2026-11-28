@@ -147,7 +147,7 @@ def parse_arguments():
     parser.add_argument("--expert-layout", choices=["ENK", "EKN"], help="Required for selected rank-3 expert tensors")
     parser.add_argument("--axes", nargs="+", choices=["fprop", "dgrad_master"], default=["fprop", "dgrad_master"])
     parser.add_argument(
-        "--sequential-dgrad", action="store_true", help="Dense sequential QDQ diagnostic, separate inputs"
+        "--sequential-dgrad", action="store_true", help="Historical Dense double-QDQ diagnostic, not current training"
     )
     parser.add_argument("--hash-weights", action="store_true")
     parser.add_argument("--allow-unsupported", action="store_true")
