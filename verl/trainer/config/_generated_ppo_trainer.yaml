@@ -576,6 +576,7 @@ critic:
       mode: disabled
       record_file: null
       replay_file: null
+      debug_native_compare: false
     dtype: bfloat16
     qat:
       _target_: verl.workers.config.QATEngineConfig
