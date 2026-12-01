@@ -15,7 +15,7 @@ from dataclasses import replace
 import torch
 
 from verl.utils.qat.mxfp_debug import warn_once
-from verl.utils.qat.mxfp_linear import MXFPQATConfig
+from verl.utils.qat.mxfp_linear import MXFPQATConfig, _quantize_activation_residual
 from verl.utils.qat.mxfp_probe import quantize_with_probe
 from verl.utils.qat.mxfp_rotation import rotate_blocks
 
@@ -231,7 +231,7 @@ class _MXFPGroupedMatmul(torch.autograd.Function):
             values = x
             if config.rotation.enable and "fprop" in config.rotation.targets:
                 values = rotate_blocks(values, config.rotation)
-            residual = values - x_fprop
+            residual = _quantize_activation_residual(values - x_fprop, config)
             correction = _call_grouped_matmul(residual, weight_fprop, group_list, ctx.group_list_type)
             if config.activation_residual_fprop_alpha != 1.0:
                 correction = correction * config.activation_residual_fprop_alpha
@@ -313,7 +313,7 @@ class _MXFPGroupedMatmul(torch.autograd.Function):
             )
             if config.activation_residual_bprop_enabled:
                 # Preserve the padded original A in the same token-rotation
-                # coordinates as the main branch, without residual QDQ.
+                # coordinates as the main branch, before residual QDQ.
                 x_wgrad_reference = x_wgrad
                 if config.rotation.enable and "wgrad" in config.rotation.targets:
                     x_wgrad_reference = (
@@ -355,9 +355,10 @@ class _MXFPGroupedMatmul(torch.autograd.Function):
                 group_type=2,
             )
             if config.activation_residual_bprop_enabled:
-                residual = x_wgrad_reference - x_wgrad
+                # Wgrad reduces tokens, so quantize [features, tokens].
+                residual = _quantize_activation_residual((x_wgrad_reference - x_wgrad).transpose(0, 1), config)
                 correction = _call_grouped_matmul(
-                    residual.transpose(0, 1),
+                    residual,
                     grad_output_wgrad,
                     wgrad_group_list,
                     group_list_type,

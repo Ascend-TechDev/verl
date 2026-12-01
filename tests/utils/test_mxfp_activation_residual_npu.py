@@ -11,6 +11,7 @@ import torch
 
 from verl.utils.qat.mxfp_linear import MXFPQATConfig, MXFPQATLinear, _target_tensor
 from verl.utils.qat.mxfp_moe import mxfp_grouped_matmul
+from verl.utils.qat.mxfp_quant import fake_quantize
 
 pytest.importorskip("torch_npu", reason="Native Ascend test requires torch_npu")
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="Ascend NPU is unavailable")
@@ -60,7 +61,8 @@ def test_dense_original_a_wgrad_on_native_npu(fprop, alpha):
     g_main_t = _target_tensor(g.T, config, "wgrad", config.activation_format, probe_operand="grad_output")
     # New lab prepares Wgrad directly from raw A, independently of Fprop.
     aq_b = _target_tensor(a.detach().T, config, "wgrad", config.activation_format).T
-    blended_a = (1 - alpha) * aq_b.float().cpu() + alpha * a.detach().float().cpu()
+    rq = fake_quantize((a.detach() - aq_b).T, "mxfp8", quant_backend="torch").T
+    blended_a = aq_b.float().cpu() + alpha * rq.float().cpu()
     reference = g_main_t.float().cpu() @ blended_a
     _check_bf16_weight_grad(corrected.weight.grad, reference)
 
@@ -88,7 +90,8 @@ def test_moe_original_a_wgrad_on_native_npu_with_empty_expert(fprop, alpha):
     # direct per-expert reference needs no copy of production padding logic.
     g_main = _target_tensor(g.T, config, "wgrad", config.activation_format, probe_operand="grad_output").T
     aq_b = _target_tensor(a.detach().T, config, "wgrad", config.activation_format).T
-    a_cpu = (1 - alpha) * aq_b.float().cpu() + alpha * a.detach().float().cpu()
+    rq = fake_quantize((a.detach() - aq_b).T, "mxfp8", quant_backend="torch").T
+    a_cpu = aq_b.float().cpu() + alpha * rq.float().cpu()
     g_cpu = g_main.float().cpu()
     reference = torch.stack([a_cpu[:32].T @ g_cpu[:32], torch.zeros(32, 64), a_cpu[32:].T @ g_cpu[32:]])
     _check_bf16_weight_grad(weight_corrected.grad, reference)

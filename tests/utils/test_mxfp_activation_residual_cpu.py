@@ -17,7 +17,19 @@ from verl.utils.qat.mxfp_moe import (
     mxfp_grouped_matmul,
     prepare_mxfp_fprop_input,
 )
+from verl.utils.qat.mxfp_quant import fake_quantize
 from verl.utils.qat.mxfp_rotation import rotate_blocks
+
+
+def _residual_qdq(residual, config):
+    return fake_quantize(
+        residual,
+        config.activation_format,
+        quant_backend=config.quant_backend,
+        rounding_mode=config.rounding_mode,
+        mxfp4_scale_alg=config.mxfp4_scale_alg,
+        mxfp4_mbs_enable=config.mxfp4_mbs_enable and config.activation_format == "mxfp4",
+    )
 
 
 def _config(**kwargs):
@@ -86,7 +98,10 @@ def test_dense_full_activation_residual_uses_two_gemms_and_preserves_weight_erro
     values = rotate_blocks(x, config.rotation) if rotation else x
     weight = _target_tensor(qat.weight, config, "fprop", config.weight_format, probe_operand="weight")
     aq = _target_tensor(x, config, "fprop", config.activation_format)
-    expected = linear(aq + alpha * (values - aq), weight, qat.bias)
+    rq = _residual_qdq(values - aq, config)
+    torch.testing.assert_close(linear_calls[1][0], rq, rtol=0, atol=0)
+    assert not torch.equal(rq, values - aq)
+    expected = linear(aq + alpha * rq, weight, qat.bias)
     torch.testing.assert_close(output, expected, rtol=2e-5, atol=2e-6)
     assert not torch.allclose(output, linear(x, qat.weight, qat.bias), rtol=1e-3, atol=1e-3)
 
@@ -158,7 +173,9 @@ def test_dense_frozen_input_and_weight_branch_keeps_bias_gradient(bias):
     x = torch.randn(3, 32)
     output = qat(x)
     weight_q = _target_tensor(qat.weight, config, "fprop", config.weight_format, probe_operand="weight")
-    torch.testing.assert_close(output, F.linear(x, weight_q, qat.bias), rtol=2e-5, atol=2e-6)
+    aq = _target_tensor(x, config, "fprop", config.activation_format)
+    expected = F.linear(aq, weight_q, qat.bias) + F.linear(_residual_qdq(x - aq, config), weight_q)
+    torch.testing.assert_close(output, expected, rtol=2e-5, atol=2e-6)
     if bias:
         output.sum().backward()
         torch.testing.assert_close(qat.bias.grad, torch.full_like(qat.bias, 3))
@@ -218,7 +235,10 @@ def test_moe_fprop_full_residual_uses_same_weight_groups_and_empty_experts(
     if shared_input:
         assert calls[0][0][0] is shared
     values = rotate_blocks(x, config.rotation) if rotation else x
-    expected = _grouped_matmul(values, weight_q, groups, group_list_type)
+    aq = prepare_mxfp_fprop_input(x, config)
+    rq = _residual_qdq(values - aq, config)
+    torch.testing.assert_close(calls[1][0][0], rq, rtol=0, atol=0)
+    expected = _grouped_matmul(aq + rq, weight_q, groups, group_list_type)
     torch.testing.assert_close(output, expected, rtol=2e-5, atol=3e-6)
 
 
@@ -322,7 +342,14 @@ def test_dense_backward_compensates_original_a_and_retains_main_g(targets, rotat
         )
     else:
         g_main_t = grad_output.reshape(-1, 64).T
-    expected = g_main_t @ a_reference_t.T
+    if wgrad_enabled:
+        a_main_t = _target_tensor(
+            x.detach().reshape(-1, 32).T, config, "wgrad", config.activation_format, pad_rotation=True
+        )
+    else:
+        a_main_t = _target_tensor(x.detach(), config, "fprop", config.activation_format).reshape(-1, 32).T
+    rq_t = _residual_qdq(a_reference_t - a_main_t, config)
+    expected = g_main_t @ a_main_t.T + g_main_t @ rq_t.T
     if not wgrad_enabled:
         expected = _rotate(expected, config, "fprop", transpose=True)
     torch.testing.assert_close(corrected.weight.grad, expected, rtol=2e-5, atol=2e-5)
@@ -457,7 +484,7 @@ def test_moe_forward_alpha_and_zero_path(monkeypatch, alpha, rotation):
     aq = prepare_mxfp_fprop_input(x, config)
     ar = rotate_blocks(x, config.rotation) if rotation else x
     wq = _transform_weight(w, config, "fprop", config.weight_format, reduction_dim=1)
-    expected = _grouped_matmul(aq + alpha * (ar - aq), wq, groups, 1)
+    expected = _grouped_matmul(aq + alpha * _residual_qdq(ar - aq, config), wq, groups, 1)
     torch.testing.assert_close(output, expected, rtol=2e-5, atol=2e-5)
 
 
@@ -549,7 +576,11 @@ def test_moe_backward_compensates_original_a_and_retains_main_g(
         a_reference = _rotate(x.detach(), config, "fprop")
         g_main = grad_output
         wgrad_groups = groups
-    expected = _grouped_matmul(a_reference.T, g_main, wgrad_groups, group_list_type, split_item=3, group_type=2)
+    a_main_t = calls[-2][0][0]
+    rq_t = _residual_qdq(a_reference.T - a_main_t, config)
+    torch.testing.assert_close(calls[-1][0][0], rq_t, rtol=0, atol=0)
+    expected = _grouped_matmul(a_main_t, g_main, wgrad_groups, group_list_type, split_item=3, group_type=2)
+    expected += _grouped_matmul(rq_t, g_main, wgrad_groups, group_list_type, split_item=3, group_type=2)
     if not wgrad_enabled:
         expected = _rotate(expected.movedim(1, -1), config, "fprop", transpose=True).movedim(-1, 1)
     torch.testing.assert_close(weight_corrected.grad, expected, rtol=2e-5, atol=2e-5)

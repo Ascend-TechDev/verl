@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from verl.utils.qat.mxfp_debug import warn_once
 from verl.utils.qat.mxfp_probe import quantize_with_probe
-from verl.utils.qat.mxfp_quant import MXFPMode, normalize_mxfp4_scale_alg, normalize_mxfp_mode
+from verl.utils.qat.mxfp_quant import MXFPMode, fake_quantize, normalize_mxfp4_scale_alg, normalize_mxfp_mode
 from verl.utils.qat.mxfp_rotation import RotationConfig, rotate_blocks
 
 _TARGETS = ("fprop", "wgrad", "dgrad")
@@ -184,6 +184,22 @@ def _prepare_wgrad_reference_input(
     return values_t
 
 
+def _quantize_activation_residual(residual: torch.Tensor, config: MXFPQATConfig) -> torch.Tensor:
+    """QDQ with independent residual block scales along the last dimension.
+
+    Callers put the GEMM reduction axis last, after rotation/padding. Do not
+    rotate again or reuse A's scales. W4A8 uses MXFP8; W4A4 uses MXFP4.
+    """
+    return fake_quantize(
+        residual,
+        config.activation_format,
+        quant_backend=config.quant_backend,
+        rounding_mode=config.rounding_mode,
+        mxfp4_scale_alg=config.mxfp4_scale_alg,
+        mxfp4_mbs_enable=config.mxfp4_mbs_enable and config.activation_format == "mxfp4",
+    )
+
+
 def _add_fprop_activation_residual(
     output: torch.Tensor,
     input: torch.Tensor,
@@ -199,7 +215,7 @@ def _add_fprop_activation_residual(
         values = input
         if config.rotation.enable and "fprop" in config.rotation.targets:
             values = rotate_blocks(values, config.rotation)
-        residual = values - quantized_input
+        residual = _quantize_activation_residual(values - quantized_input, config)
         correction = F.linear(residual, quantized_weight)
         if config.activation_residual_fprop_alpha != 1.0:
             correction = correction * config.activation_residual_fprop_alpha
@@ -306,7 +322,7 @@ class _MXFPLinear(torch.autograd.Function):
                 # The enabled Wgrad path uses raw A independently of Fprop QDQ.
                 # Disabled Wgrad retains Fprop STE coordinates, including rotation.
                 reference_input_t = _prepare_wgrad_reference_input(input, config, ctx.wgrad_enabled)
-                residual_t = reference_input_t - input_t
+                residual_t = _quantize_activation_residual(reference_input_t - input_t, config)
                 # Reuse the exact main-branch G; do not compensate G or W.
                 correction = grad_output_t.matmul(residual_t.transpose(0, 1))
                 if config.activation_residual_bprop_alpha != 1.0:

@@ -48,6 +48,38 @@ size before applying token-axis transforms. Blocks never mix different experts.
 The group list is adjusted for those temporary rows; original routing and output
 shapes are unchanged.
 
+## Quantized activation-residual compensation
+
+`activation_residual_fprop` (AF) and `activation_residual_bprop` (AB) default
+to false. Their independent `*_alpha` coefficients are in [0, 1], default 1.
+For an enabled path, form `R = A_reference - A_main` in that path's coordinates,
+then independently quantize/dequantize `Rq = QDQ(R)`. W4A8 uses **MXFP8** for
+Rq, W4A4 uses MXFP4. Rq uses its own 32-element block scales and the activation
+rounding/backend/MXFP4 settings; do not reuse A's scales or rotate R again.
+
+AF computes `linear(A_main, Wq, bias) + alpha * linear(Rq, Wq)`.
+AB computes `G_main.T @ A_main + alpha * G_main.T @ Rq`; Wgrad residual
+QDQ groups tokens, after any per-expert padding and token rotation. Both
+products reuse the same main-branch G. W and G are not compensated.
+Alpha scales the **second GEMM/GMM result**, after residual QDQ. Zero alpha
+bypasses the extra path; a positive-alpha zero residual still executes it.
+AF's correction remains detached and does not add a Wgrad contribution.
+
+This replaces the previous unquantized floating residual. Alpha=1 no longer
+exactly restores A: second-pass quantization error remains. New experiments
+must use separate run directories and record both repository SHAs. Historical
+floating-residual accuracy is not validation of this algorithm. QDQ retains
+the input floating dtype and this is still a floating GEMM/GMM simulation,
+not a native W4A8 kernel speedup. The existing quantization-error probe records
+main operands; it does not separately report residual-QDQ error.
+
+On a configured Linux/NPU environment, run the residual regressions:
+
+```bash
+python -m pytest -q tests/utils/test_mxfp_activation_residual_cpu.py \
+  tests/utils/test_mxfp_activation_residual_npu.py
+```
+
 ## Quantization error collection
 
 Each record measures the local QDQ error for one
