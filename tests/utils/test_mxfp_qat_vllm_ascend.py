@@ -117,3 +117,21 @@ def test_activation_residual_bridge_rejects_invalid_alpha(field, value):
         mxfp_qat_config_to_vllm_ascend_env(
             {"mode": "mxfp_w4a8", "group_size": 32, "quant_backend": "torch", field: value}
         )
+
+
+def test_mxfp_qat_config_propagates_mbs_and_rejects_unsupported_scale():
+    env = mxfp_qat_config_to_vllm_ascend_env(
+        {"mode": "mxfp_w4a8", "group_size": 32, "quant_backend": "torch", "mxfp4_mbs_enable": True}
+    )
+    assert env["VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE"] == "true"
+
+    with pytest.raises(ValueError, match="mxfp4_scale_alg='standard'"):
+        mxfp_qat_config_to_vllm_ascend_env(
+            {
+                "mode": "mxfp_w4a8",
+                "group_size": 32,
+                "quant_backend": "torch",
+                "mxfp4_mbs_enable": True,
+                "mxfp4_scale_alg": "cx",
+            }
+        )

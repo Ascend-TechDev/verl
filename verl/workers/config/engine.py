@@ -66,6 +66,9 @@ class EngineRouterReplayConfig(BaseConfig):
     mode: str = "disabled"
     record_file: Optional[str] = None
     replay_file: Optional[str] = None
+    # FSDP2 R3: compare native and replay forwards on the same old-log-prob
+    # micro-batch. Diagnostic only; adds one forward per rank per rollout batch.
+    debug_native_compare: bool = False
 
     def __post_init__(self):
         """Validate router replay configuration."""
@@ -156,6 +159,7 @@ class QATEngineConfig(BaseConfig):
     quant_backend: str = "npu"
     rounding_mode: str = "rint"
     mxfp4_scale_alg: str = "standard"
+    mxfp4_mbs_enable: bool = False
     fake_quant_targets: list[str] = field(default_factory=lambda: ["Fprop"])
     backward_reduction_axis_fake_quant: bool = False
     activation_residual_fprop: bool = False

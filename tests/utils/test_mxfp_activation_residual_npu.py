@@ -58,8 +58,8 @@ def test_dense_original_a_wgrad_on_native_npu(fprop, alpha):
     corrected_output.backward(g)
     torch.testing.assert_close(a_corrected.grad, a.grad, rtol=0, atol=0)
     g_main_t = _target_tensor(g.T, config, "wgrad", config.activation_format, probe_operand="grad_output")
-    aq = _target_tensor(a.detach(), config, "fprop", config.activation_format)
-    aq_b = _target_tensor(aq.T, config, "wgrad", config.activation_format).T
+    # New lab prepares Wgrad directly from raw A, independently of Fprop.
+    aq_b = _target_tensor(a.detach().T, config, "wgrad", config.activation_format).T
     blended_a = (1 - alpha) * aq_b.float().cpu() + alpha * a.detach().float().cpu()
     reference = g_main_t.float().cpu() @ blended_a
     _check_bf16_weight_grad(corrected.weight.grad, reference)

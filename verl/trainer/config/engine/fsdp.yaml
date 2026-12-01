@@ -59,6 +59,15 @@ forward_only: false
 # fsdp or fsdp2
 strategy: fsdp
 
+# Qwen3 MoE on Ascend, FSDP2/SP=1 only. R3 also requires vLLM rollout capture.
+# Diagnostics and strict validation are always enabled at WARNING level.
+router_replay:
+  _target_: verl.workers.config.EngineRouterReplayConfig
+  mode: disabled
+  record_file: null
+  replay_file: null
+  debug_native_compare: false
+
 # Mixed precision training param dtype
 dtype: bfloat16 # ["bfloat16", "float16"]
 
@@ -112,10 +121,13 @@ qat:
   # MXFP4 shared-scale algorithm: standard (current OCP behavior), tfs, or cx.
   mxfp4_scale_alg: "standard"
 
+  # Apply Macro-block Scaling (MBS) with a shared correction per 128-value macroblock.
+  mxfp4_mbs_enable: false
+
   # MXFP pseudo-quantization locations. Valid values are Fprop, Dgrad, and Wgrad.
   fake_quant_targets: [Fprop]
 
-  # Cache a separately quantized operand for the backward reduction axis when true.
+  # Compatibility field; selected backward operands are always transformed on demand from pre-QDQ values.
   backward_reduction_axis_fake_quant: false
 
   # Complete floating-point activation residual branch in forward (also sent to rollout).

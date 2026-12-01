@@ -307,8 +307,9 @@ def test_dense_backward_compensates_original_a_and_retains_main_g(targets, rotat
     torch.testing.assert_close(x_corrected.grad, x.grad, rtol=0, atol=0)
     torch.testing.assert_close(corrected.bias.grad, baseline.bias.grad, rtol=0, atol=0)
 
-    a_reference_t = _rotate(x.detach(), config, "fprop").reshape(-1, 32).T
     wgrad_enabled = "wgrad" in targets or "wgrad" in rotation_targets
+    a_reference = x.detach() if wgrad_enabled else _rotate(x.detach(), config, "fprop")
+    a_reference_t = a_reference.reshape(-1, 32).T
     if wgrad_enabled:
         a_reference_t = _rotate(a_reference_t, config, "wgrad", pad_to_block=True)
         g_main_t = _target_tensor(
@@ -321,12 +322,18 @@ def test_dense_backward_compensates_original_a_and_retains_main_g(targets, rotat
         )
     else:
         g_main_t = grad_output.reshape(-1, 64).T
-    expected = _rotate(g_main_t @ a_reference_t.T, config, "fprop", transpose=True)
+    expected = g_main_t @ a_reference_t.T
+    if not wgrad_enabled:
+        expected = _rotate(expected, config, "fprop", transpose=True)
     torch.testing.assert_close(corrected.weight.grad, expected, rtol=2e-5, atol=2e-5)
-    assert not torch.allclose(corrected.weight.grad, baseline.weight.grad, rtol=1e-4, atol=1e-4)
+    if "wgrad" in targets or not wgrad_enabled:
+        assert not torch.allclose(corrected.weight.grad, baseline.weight.grad, rtol=1e-4, atol=1e-4)
+    else:
+        # Rotation alone has no A quantization error to compensate.
+        torch.testing.assert_close(corrected.weight.grad, baseline.weight.grad, rtol=2e-5, atol=2e-5)
     if "wgrad" in targets:
         g_reference_t = _rotate(grad_output.reshape(-1, 64).T, config, "wgrad", pad_to_block=True)
-        g_compensated = _rotate(g_reference_t @ a_reference_t.T, config, "fprop", transpose=True)
+        g_compensated = g_reference_t @ a_reference_t.T
         # The remaining G quantization error must not be silently compensated.
         assert not torch.allclose(corrected.weight.grad, g_compensated, rtol=1e-4, atol=1e-4)
 
@@ -334,7 +341,7 @@ def test_dense_backward_compensates_original_a_and_retains_main_g(targets, rotat
 @pytest.mark.parametrize("need_input_grad,need_weight_grad", [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize("bprop", [False, True])
 @pytest.mark.parametrize("alpha", [0.0, 0.5, 1.0])
-def test_dense_backward_only_saves_original_a_when_compensated_weight_grad_is_needed(
+def test_dense_backward_reuses_single_raw_a_for_main_and_compensated_weight_grad(
     monkeypatch, need_input_grad, need_weight_grad, bprop, alpha
 ):
     torch.manual_seed(73)
@@ -349,9 +356,8 @@ def test_dense_backward_only_saves_original_a_when_compensated_weight_grad_is_ne
     saved_raw_a = []
 
     def pack(tensor):
-        # QDQ's existing autograd may save views of raw A as well. Count the
-        # detached, original-shaped operand added specifically for compensation.
-        if tensor.data_ptr() == x.data_ptr() and tensor.shape == x.shape and not tensor.requires_grad:
+        # New lab retains raw A for independent Wgrad, shared by compensation.
+        if tensor.data_ptr() == x.data_ptr() and tensor.shape == x.shape:
             saved_raw_a.append(tensor)
         return tensor
 
@@ -368,7 +374,7 @@ def test_dense_backward_only_saves_original_a_when_compensated_weight_grad_is_ne
     matmuls.clear()
     output.backward(torch.randn_like(output))
     active = bprop and alpha > 0
-    assert len(saved_raw_a) == int(active and need_weight_grad)
+    assert len(saved_raw_a) == int(need_weight_grad)
     assert len(matmuls) == int(need_input_grad) + int(need_weight_grad) * (2 if active else 1)
     if active and need_weight_grad:
         assert matmuls[-1][0] is matmuls[-2][0]
@@ -379,10 +385,13 @@ def test_dense_backward_only_saves_original_a_when_compensated_weight_grad_is_ne
 @pytest.mark.parametrize("alpha", [0.0, 0.25, 0.5, 0.75, 1.0])
 @pytest.mark.parametrize("moe", [False, True])
 @pytest.mark.parametrize("rotation", [False, True])
-def test_backward_alpha_interpolates_wgrad_with_fixed_g(monkeypatch, alpha, moe, rotation):
+@pytest.mark.parametrize("mbs", [False, True])
+@pytest.mark.parametrize("checkpoint_mode", [None, True, False])
+def test_backward_alpha_interpolates_wgrad_with_fixed_g(monkeypatch, alpha, moe, rotation, mbs, checkpoint_mode):
     torch.manual_seed(83)
     monkeypatch.setattr("verl.utils.qat.mxfp_moe._call_grouped_matmul", _grouped_matmul)
     config = _config(
+        mxfp4_mbs_enable=mbs,
         fake_quant_targets=("fprop", "dgrad", "wgrad"),
         activation_residual_fprop=True,
         activation_residual_fprop_alpha=0.5,
@@ -398,13 +407,24 @@ def test_backward_alpha_interpolates_wgrad_with_fixed_g(monkeypatch, alpha, moe,
         x = a.clone().requires_grad_()
         if moe:
             weight = w.clone().requires_grad_()
-            output = mxfp_grouped_matmul(x, weight, torch.tensor([3, 0, 33]), current, name="alpha")
+
+            def forward(values, weights, selected_config=current):
+                return mxfp_grouped_matmul(values, weights, torch.tensor([3, 0, 33]), selected_config, name="alpha")
         else:
             layer = MXFPQATLinear(32, 64, False, current)
             with torch.no_grad():
                 layer.weight.copy_(w)
             weight = layer.weight
-            output = layer(x)
+
+            def forward(values, weights, selected_layer=layer):
+                return selected_layer(values)
+
+        if checkpoint_mode is None:
+            output = forward(x, weight)
+        else:
+            from torch.utils.checkpoint import checkpoint
+
+            output = checkpoint(forward, x, weight, use_reentrant=checkpoint_mode)
         output.backward(g)
         results.append((output.detach(), x.grad, weight.grad))
     base, full, actual = results
