@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint
 
 from verl.utils.qat import mxfp_probe, mxfp_quant
 from verl.utils.qat.mxfp_linear import MXFPQATConfig, MXFPQATLinear
-from verl.utils.qat.mxfp_moe import mxfp_grouped_matmul
+from verl.utils.qat.mxfp_moe import _pad_expert_rows, mxfp_grouped_matmul
 from verl.utils.qat.mxfp_probe import (
     begin_quant_error_probe_step,
     finish_quant_error_probe_step,
@@ -191,13 +191,17 @@ def test_qat_without_probe_preserves_fake_quant_grad_context(monkeypatch):
     torch.testing.assert_close(source.grad, torch.ones_like(source))
 
 
-@pytest.mark.parametrize("mode", ["mxfp_w8a8", "mxfp_w4a8"])
+@pytest.mark.parametrize(
+    ("mode", "scale_alg"),
+    [("mxfp_w8a8", "standard")]
+    + [(mode, alg) for mode in ("mxfp_w4a8", "mxfp_w4a4") for alg in ("standard", "tfs", "cx")],
+)
 @pytest.mark.parametrize("rotation", [False, True])
 @pytest.mark.parametrize("high_precision", [False, True])
 @pytest.mark.parametrize("worker_thread", [False, True])
 @pytest.mark.parametrize("reentrant", [None, False, True])
 def test_dense_probe_measures_independent_backward_qdq(
-    tmp_path, monkeypatch, rotation, high_precision, worker_thread, mode, reentrant
+    tmp_path, monkeypatch, rotation, high_precision, worker_thread, mode, scale_alg, reentrant
 ):
     torch.manual_seed(59)
     output_path = tmp_path / "independent.json"
@@ -209,7 +213,8 @@ def test_dense_probe_measures_independent_backward_qdq(
         fake_quant_targets=("fprop", "dgrad", "wgrad"),
         rotation_enable=rotation,
         rotation_targets=("fprop", "dgrad", "wgrad"),
-        mxfp4_mbs_enable=mode == "mxfp_w4a8",
+        mxfp4_mbs_enable=mode != "mxfp_w8a8",
+        mxfp4_scale_alg=scale_alg,
         layer_name="model.layers.3.self_attn.q_proj",
         probe_quant_error=True,
         probe_quant_error_use_high_precision=high_precision,
@@ -243,7 +248,7 @@ def test_dense_probe_measures_independent_backward_qdq(
         if rotation:
             source = rotate_blocks(source, config.rotation)
         fmt = config.weight_format if key[1] == "weight" else config.activation_format
-        quantized = mxfp_quant.fake_quantize(source, fmt, mxfp4_mbs_enable=fmt == "mxfp4")
+        quantized = mxfp_quant.fake_quantize(source, fmt, mxfp4_mbs_enable=fmt == "mxfp4", mxfp4_scale_alg=scale_alg)
         expected_l2 = ((quantized - source).square().sum() / source.square().sum()).sqrt().item()
         assert records[key]["relative_l2"] == pytest.approx(expected_l2, rel=1e-5)
         assert records[key]["count"] == source.numel()
@@ -252,8 +257,10 @@ def test_dense_probe_measures_independent_backward_qdq(
 @pytest.mark.parametrize("reentrant", [False, True])
 @pytest.mark.parametrize("high_precision", [False, True])
 @pytest.mark.parametrize("worker_thread", [False, True])
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+@pytest.mark.parametrize("mode", ["mxfp_w4a8", "mxfp_w4a4"])
 def test_moe_probe_records_recomputed_backward_operands(
-    tmp_path, monkeypatch, reentrant, high_precision, worker_thread
+    tmp_path, monkeypatch, reentrant, high_precision, worker_thread, scale_alg, mode
 ):
     def grouped_matmul(x, weight, groups, group_list_type, *, split_item=2, group_type=0):
         counts = groups.tolist()
@@ -268,12 +275,13 @@ def test_moe_probe_records_recomputed_backward_operands(
     probe = mxfp_probe.MXFPQuantErrorProbe(output_path)
     monkeypatch.setattr(mxfp_probe, "_PROBE", probe)
     config = MXFPQATConfig(
-        mode="mxfp_w4a8",
+        mode=mode,
         quant_backend="torch",
         fake_quant_targets=("fprop", "dgrad", "wgrad"),
         rotation_enable=True,
         rotation_targets=("fprop", "dgrad", "wgrad"),
         mxfp4_mbs_enable=True,
+        mxfp4_scale_alg=scale_alg,
         layer_name="model.layers.3.mlp",
         probe_quant_error=True,
         probe_quant_error_use_high_precision=high_precision,
@@ -305,6 +313,16 @@ def test_moe_probe_records_recomputed_backward_operands(
         ("wgrad", "grad_output"),
     }
     assert len(records) == 6
+    with torch.no_grad():
+        padded_x, padded_grad, _, valid_indices = _pad_expert_rows(x, torch.ones_like(output), groups, 1, 32)
+    sources = {
+        ("fprop", "activation"): x.detach(),
+        ("fprop", "weight"): weight.detach().movedim(1, -1),
+        ("dgrad", "grad_output"): torch.ones_like(output),
+        ("dgrad", "weight"): weight.detach(),
+        ("wgrad", "activation"): padded_x.T,
+        ("wgrad", "grad_output"): padded_grad.T,
+    }
     for record in records:
         expected_count = (
             weight.numel()
@@ -312,6 +330,14 @@ def test_moe_probe_records_recomputed_backward_operands(
             else (x.numel() if record["operand"] == "activation" else output.numel())
         )
         assert record["count"] == expected_count
+        source = rotate_blocks(sources[record["target"], record["operand"]], config.rotation)
+        fmt = config.weight_format if record["operand"] == "weight" else config.activation_format
+        quantized = mxfp_quant.fake_quantize(source, fmt, mxfp4_mbs_enable=fmt == "mxfp4", mxfp4_scale_alg=scale_alg)
+        if record["target"] == "wgrad":
+            source = source.index_select(-1, valid_indices)
+            quantized = quantized.index_select(-1, valid_indices)
+        expected_l2 = ((quantized - source).square().sum() / source.square().sum()).sqrt().item()
+        assert record["relative_l2"] == pytest.approx(expected_l2, rel=1e-5, abs=1e-8)
     assert torch.isfinite(x.grad).all()
     assert torch.isfinite(weight.grad).all()
 

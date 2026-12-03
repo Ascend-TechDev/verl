@@ -86,19 +86,23 @@ def test_mxfp_qat_config_rejects_npu_stochastic_rounding():
         )
 
 
-def test_mxfp_qat_config_propagates_mbs_and_rejects_unsupported_scale():
+@pytest.mark.parametrize("mode", ["mxfp_w4a8", "mxfp_w4a4"])
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+def test_mxfp_qat_config_propagates_mbs_with_scale_algorithm(mode, scale_alg):
     env = mxfp_qat_config_to_vllm_ascend_env(
-        {"mode": "mxfp_w4a8", "group_size": 32, "quant_backend": "torch", "mxfp4_mbs_enable": True}
+        {
+            "mode": mode,
+            "group_size": 32,
+            "quant_backend": "torch",
+            "mxfp4_mbs_enable": True,
+            "mxfp4_scale_alg": scale_alg,
+            "fake_quant_targets": ["Fprop", "Dgrad", "Wgrad"],
+            "rotation_enable": True,
+            "rotation_targets": ["Fprop", "Dgrad", "Wgrad"],
+            "experts": {"enable": True},
+        }
     )
     assert env["VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE"] == "true"
-
-    with pytest.raises(ValueError, match="mxfp4_scale_alg='standard'"):
-        mxfp_qat_config_to_vllm_ascend_env(
-            {
-                "mode": "mxfp_w4a8",
-                "group_size": 32,
-                "quant_backend": "torch",
-                "mxfp4_mbs_enable": True,
-                "mxfp4_scale_alg": "cx",
-            }
-        )
+    assert env["VLLM_ASCEND_QAT_MXFP4_SCALE_ALG"] == scale_alg
+    assert json.loads(env["VLLM_ASCEND_QAT_MXFP8_FAKE_QUANT_TARGETS"]) == ["fprop", "dgrad", "wgrad"]
+    assert json.loads(env["VLLM_ASCEND_QAT_MXFP8_ROTATION_TARGETS"]) == ["fprop", "dgrad", "wgrad"]

@@ -83,23 +83,47 @@ def test_fake_quant_pads_and_restores_non_aligned_dimension(fmt):
     assert torch.isfinite(y).all()
 
 
-def test_mxfp4_mbs_matches_macroblock_qdq_with_inverse_correction():
-    x = torch.linspace(-3.8, 4.0, 128, dtype=torch.float32).reshape(1, 128).to(torch.bfloat16)
-    expected = (fake_quantize(x.to(torch.float32) * 1.5, "mxfp4") / 1.5).to(x.dtype)
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_mbs_matches_macroblock_qdq_with_inverse_correction(scale_alg, dtype):
+    # Macroblock amax=4 gives c=1.5. Corrected block maxima are 6, 3.75,
+    # 3.3 and 1.5, exercising different standard/TFS/CX exponent decisions.
+    x = torch.tensor([4.0] * 32 + [2.5] * 32 + [2.2] + [0.2] * 31 + [1.0] * 32, dtype=dtype).reshape(1, 128)
+    second_block = 2.0 if scale_alg == "standard" else 8.0 / 3.0
+    small_value = 1.0 / 3.0 if scale_alg == "tfs" else 1.0 / 6.0
+    expected = torch.tensor(
+        [4.0] * 32 + [second_block] * 32 + [2.0] + [small_value] * 31 + [1.0] * 32, dtype=dtype
+    ).reshape_as(x)
 
-    actual = fake_quantize(x, "mxfp4", mxfp4_mbs_enable=True)
+    actual = fake_quantize(x, "mxfp4", mxfp4_mbs_enable=True, mxfp4_scale_alg=scale_alg)
 
     assert actual.dtype == x.dtype
     torch.testing.assert_close(actual, expected)
     assert not torch.equal(actual, fake_quantize(x, "mxfp4"))
 
 
-def test_mxfp4_mbs_handles_partial_final_macroblock():
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+@pytest.mark.parametrize("rounding_mode", ["rint", "round", "hash", "random"])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_mxfp4_mbs_handles_partial_final_macroblock(scale_alg, rounding_mode, transpose):
     x = torch.linspace(-2.0, 2.0, 160, dtype=torch.float32).reshape(2, 80)
-    actual = fake_quantize(x, "mxfp4", mxfp4_mbs_enable=True)
+    if transpose:
+        x = x.T  # Exercise non-contiguous operands as well as row padding.
+    # Both macroblocks have amax=2, so both corrections must be exactly 1.5.
+    rng_state = torch.random.get_rng_state()
+    expected = fake_quantize(x * 1.5, "mxfp4", mxfp4_scale_alg=scale_alg, rounding_mode=rounding_mode) / 1.5
+    torch.random.set_rng_state(rng_state)
+    actual = fake_quantize(x, "mxfp4", mxfp4_mbs_enable=True, mxfp4_scale_alg=scale_alg, rounding_mode=rounding_mode)
 
     assert actual.shape == x.shape
     assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+def test_mxfp4_mbs_preserves_zero_blocks(scale_alg):
+    x = torch.zeros(2, 80)
+    torch.testing.assert_close(fake_quantize(x, "mxfp4", mxfp4_mbs_enable=True, mxfp4_scale_alg=scale_alg), x)
 
 
 def test_rotation_is_seeded_and_orthogonal():
@@ -122,13 +146,23 @@ def test_linear_replacement_reuses_parameters_and_has_identity_without_transform
     assert torch.equal(qat(x), linear(x))
 
 
-def test_mxfp4_mbs_config_rejects_unsupported_modes_and_scale_algorithms():
-    config = MXFPQATConfig(mode="mxfp_w4a8", quant_backend="torch", mxfp4_mbs_enable=True)
+@pytest.mark.parametrize("mode", ["mxfp_w4a8", "mxfp_w4a4"])
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx", "ocp", 0, 1, 2])
+def test_mxfp4_mbs_config_accepts_scale_algorithms(mode, scale_alg):
+    config = MXFPQATConfig(mode=mode, quant_backend="torch", mxfp4_mbs_enable=True, mxfp4_scale_alg=scale_alg)
     assert config.mxfp4_mbs_enable
+    assert config.mxfp4_scale_alg == normalize_mxfp4_scale_alg(scale_alg)
+
+
+def test_mxfp4_mbs_rejects_unsupported_mode_backend_and_scale_algorithm():
     with pytest.raises(ValueError, match="requires an MXFP4 QAT mode"):
         MXFPQATConfig(mode="mxfp_w8a8", quant_backend="torch", mxfp4_mbs_enable=True)
-    with pytest.raises(ValueError, match="mxfp4_scale_alg='standard'"):
-        MXFPQATConfig(mode="mxfp_w4a8", quant_backend="torch", mxfp4_scale_alg="tfs", mxfp4_mbs_enable=True)
+    with pytest.raises(ValueError, match="requires fmt='mxfp4'"):
+        fake_quantize(torch.ones(1, 32), "mxfp8", mxfp4_mbs_enable=True)
+    with pytest.raises(ValueError, match="quant_backend='torch'"):
+        MXFPQATConfig(mode="mxfp_w4a8", quant_backend="npu", mxfp4_scale_alg="cx", mxfp4_mbs_enable=True)
+    with pytest.raises(ValueError, match="Unsupported MXFP4 scale algorithm"):
+        fake_quantize(torch.ones(1, 32), "mxfp4", mxfp4_scale_alg="unknown", mxfp4_mbs_enable=True)
 
 
 def test_mxfp4_mbs_linear_forward_and_backward_targets():
@@ -223,7 +257,9 @@ def test_linear_rotation_gradients_match_unrotated_linear(rotation_targets):
 )
 @pytest.mark.parametrize("rotation", [False, True])
 @pytest.mark.parametrize("legacy_cache", [False, True])
-def test_linear_backward_matches_independent_raw_operand_recipe(mode, mbs, rotation, legacy_cache):
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_linear_backward_matches_independent_raw_operand_recipe(mode, mbs, rotation, legacy_cache, scale_alg, dtype):
     torch.manual_seed(47)
     config = MXFPQATConfig(
         mode=mode,
@@ -233,22 +269,26 @@ def test_linear_backward_matches_independent_raw_operand_recipe(mode, mbs, rotat
         rotation_targets=("fprop", "dgrad", "wgrad"),
         rotation_seed=13,
         mxfp4_mbs_enable=mbs,
+        mxfp4_scale_alg=scale_alg,
         backward_reduction_axis_fake_quant=legacy_cache,
     )
-    qat = MXFPQATLinear(32, 64, True, config)
-    x = torch.randn(2, 17, 32, requires_grad=True)
-    grad_output = torch.randn(2, 17, 64)
+    qat = MXFPQATLinear(32, 64, True, config).to(dtype)
+    x = torch.randn(2, 17, 32, dtype=dtype, requires_grad=True)
+    grad_output = torch.randn(2, 17, 64, dtype=dtype)
 
     def operand(tensor, fmt, *, pad=False):
         if rotation:
             tensor = rotate_blocks(tensor, config.rotation, pad_to_block=pad)
-        return fake_quantize(tensor, fmt, mxfp4_mbs_enable=mbs and fmt == "mxfp4")
+        quantized = fake_quantize(tensor, fmt, mxfp4_mbs_enable=mbs and fmt == "mxfp4", mxfp4_scale_alg=scale_alg)
+        # Include the model-visible STE arithmetic, which can round in BF16.
+        return tensor + (quantized - tensor)
 
     with torch.no_grad():
         input_matrix = x.reshape(-1, 32)
         gradient_matrix = grad_output.reshape(-1, 64)
-        expected_y = operand(input_matrix, config.activation_format) @ operand(qat.weight, config.weight_format).T
-        expected_y += qat.bias
+        expected_y = torch.nn.functional.linear(
+            operand(x, config.activation_format), operand(qat.weight, config.weight_format), qat.bias
+        ).reshape(-1, 64)
         expected_dx = operand(gradient_matrix, config.activation_format) @ operand(qat.weight.T, config.weight_format).T
         expected_dw = (
             operand(gradient_matrix.T, config.activation_format, pad=True)
@@ -309,15 +349,18 @@ def test_linear_defers_backward_transforms_and_saves_only_required_raw_operands(
 
 
 @pytest.mark.parametrize("reentrant", [False, True])
-def test_linear_checkpoint_matches_deferred_backward_without_checkpoint(reentrant):
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+@pytest.mark.parametrize("mode", ["mxfp_w4a8", "mxfp_w4a4"])
+def test_linear_checkpoint_matches_deferred_backward_without_checkpoint(reentrant, scale_alg, mode):
     torch.manual_seed(53)
     config = MXFPQATConfig(
-        mode="mxfp_w4a8",
+        mode=mode,
         quant_backend="torch",
         fake_quant_targets=("fprop", "dgrad", "wgrad"),
         rotation_enable=True,
         rotation_targets=("fprop", "dgrad", "wgrad"),
         mxfp4_mbs_enable=True,
+        mxfp4_scale_alg=scale_alg,
     )
     reference = MXFPQATLinear(32, 64, True, config)
     replayed = MXFPQATLinear(32, 64, True, replace(config, backward_reduction_axis_fake_quant=False))
@@ -337,7 +380,8 @@ def test_linear_checkpoint_matches_deferred_backward_without_checkpoint(reentran
 
 @pytest.mark.parametrize("targets", [("fprop",), ("fprop", "dgrad"), ("fprop", "wgrad")])
 @pytest.mark.parametrize(("need_input_grad", "need_weight_grad"), [(True, True), (True, False), (False, True)])
-def test_linear_disabled_backward_targets_preserve_fprop_ste(targets, need_input_grad, need_weight_grad):
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+def test_linear_disabled_backward_targets_preserve_fprop_ste(targets, need_input_grad, need_weight_grad, scale_alg):
     from verl.utils.qat.mxfp_linear import _target_tensor
 
     torch.manual_seed(67)
@@ -345,6 +389,8 @@ def test_linear_disabled_backward_targets_preserve_fprop_ste(targets, need_input
         mode="mxfp_w4a8",
         quant_backend="torch",
         fake_quant_targets=targets,
+        mxfp4_mbs_enable=True,
+        mxfp4_scale_alg=scale_alg,
         rotation_enable=True,
         rotation_targets=("fprop",),
     )

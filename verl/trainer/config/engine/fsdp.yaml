@@ -122,6 +122,7 @@ qat:
   mxfp4_scale_alg: "standard"
 
   # Apply Macro-block Scaling (MBS) with a shared correction per 128-value macroblock.
+  # Composes with every mxfp4_scale_alg: standard, tfs, and cx (MXFP4 operands only).
   mxfp4_mbs_enable: false
 
   # MXFP pseudo-quantization locations. Valid values are Fprop, Dgrad, and Wgrad.

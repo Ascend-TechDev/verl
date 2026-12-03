@@ -255,6 +255,8 @@ def _apply_mxfp4_mbs_correction(tensor: torch.Tensor) -> tuple[torch.Tensor, tor
     macroblocks = values.reshape(-1, MXFP4_MBS_MACROBLOCK_SIZE)
     amax = macroblocks.abs().amax(dim=-1)
     safe_amax = torch.where(amax == 0, torch.ones_like(amax), amax)
+    # MBS uses E2M1's representable maximum (6), independently of the
+    # standard/TFS/CX threshold used to select each corrected block's exponent.
     inverse_scale = MXFP4_MAX_NORM / safe_amax
     mantissa_mask = (1 << _MXFP4_MBS_MANTISSA_BITS) - 1
     mantissa = torch.bitwise_and(inverse_scale.contiguous().view(torch.int32).to(torch.int64), mantissa_mask)
@@ -323,8 +325,6 @@ def fake_quantize(
     if mxfp4_mbs_enable:
         if fmt != "mxfp4":
             raise ValueError("MXFP4 MBS requires fmt='mxfp4'")
-        if normalize_mxfp4_scale_alg(mxfp4_scale_alg) != "standard":
-            raise ValueError("MXFP4 MBS currently requires mxfp4_scale_alg='standard'")
         tensor, mbs_correction = _apply_mxfp4_mbs_correction(tensor)
     padded = (-tensor.shape[-1]) % MXFP_GROUP_SIZE
     if padded:

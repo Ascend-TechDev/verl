@@ -187,13 +187,19 @@ def test_grouped_matmul_rotation_gradients_match_unrotated_matmul(monkeypatch, r
 
 @pytest.mark.parametrize("mbs", [False, True])
 @pytest.mark.parametrize("group_list_type", [0, 1])
-def test_grouped_matmul_backward_uses_independent_raw_operands(monkeypatch, mbs, group_list_type):
+@pytest.mark.parametrize("scale_alg", ["standard", "tfs", "cx"])
+@pytest.mark.parametrize("mode", ["mxfp_w4a8", "mxfp_w4a4"])
+@pytest.mark.parametrize("rotation", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_grouped_matmul_backward_uses_independent_raw_operands(
+    monkeypatch, mbs, group_list_type, scale_alg, mode, rotation, dtype
+):
     monkeypatch.setattr("verl.utils.qat.mxfp_moe._call_grouped_matmul", _fake_grouped_matmul)
     torch.manual_seed(61)
-    config = replace(_config(), mode="mxfp_w4a8", mxfp4_mbs_enable=mbs)
-    x = torch.randn(35, 32, requires_grad=True)
-    weight = torch.randn(3, 32, 64, requires_grad=True)
-    grad_output = torch.randn(35, 64)
+    config = replace(_config(), mode=mode, mxfp4_mbs_enable=mbs, mxfp4_scale_alg=scale_alg, rotation_enable=rotation)
+    x = torch.randn(35, 32, dtype=dtype, requires_grad=True)
+    weight = torch.randn(3, 32, 64, dtype=dtype, requires_grad=True)
+    grad_output = torch.randn(35, 64, dtype=dtype)
     counts = torch.tensor([7, 0, 28])
     groups = counts.cumsum(0) if group_list_type == 0 else counts
     with torch.no_grad():

@@ -118,10 +118,10 @@ def block_class(monkeypatch):
     )
 
 
-def _nested_inputs(lengths, layers=2):
+def _nested_inputs(lengths, layers=2, experts=4, topk=2):
     offsets = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()])
     ids = torch.nested.nested_tensor_from_jagged(torch.arange(sum(lengths)), offsets)
-    targets = (torch.arange(sum(lengths) * layers).view(-1, layers, 1) + torch.tensor([2, 3])) % 4
+    targets = (torch.arange(sum(lengths) * layers).view(-1, layers, 1) + torch.arange(2, 2 + topk)) % experts
     routes = torch.nested.nested_tensor_from_jagged(targets, offsets)
     return ids, routes, torch.ones(len(lengths), 3)
 
@@ -191,29 +191,33 @@ def test_production_dispatch_and_gate_expert_gradients_match_oracle(block_class,
     assert not replay.active and replay._targets is None and not replay._forward_indices
 
 
-@pytest.mark.parametrize("qat", [False, True])
-def test_nonreentrant_checkpoint_and_dynamic_microbatches(block_class, qat, caplog):
+@pytest.mark.parametrize("scale_alg", [None, "standard", "tfs", "cx"])
+@pytest.mark.parametrize("mode", ["mxfp_w4a8", "mxfp_w4a4"])
+def test_nonreentrant_checkpoint_and_dynamic_microbatches(block_class, scale_alg, mode, caplog):
     torch.manual_seed(14)
-    model = nn.ModuleList([block_class(), block_class()])
-    if qat:
+    # Qwen3-30B-A3B routing geometry; reduced feature sizes keep this CPU-only.
+    model = nn.ModuleList([block_class(num_experts=128, top_k=8) for _ in range(2)])
+    if scale_alg is not None:
         config = MXFPQATConfig(
-            mode="mxfp_w4a8",
+            mode=mode,
             quant_backend="torch",
             fake_quant_targets=("fprop", "dgrad", "wgrad"),
             backward_reduction_axis_fake_quant=True,
             rotation_enable=True,
-            rotation_targets=("fprop", "dgrad"),
+            rotation_targets=("fprop", "dgrad", "wgrad"),
             rotation_block_size=32,
             rotation_seed=7,
+            mxfp4_mbs_enable=True,
+            mxfp4_scale_alg=scale_alg,
         )
         assert attach_mxfp_expert_qat(model, config) == 2
     plain_model = copy.deepcopy(model)
-    replay = FSDPRouterReplay(2, 4, 2, 0, True)
-    plain = FSDPRouterReplay(2, 4, 2, 0, False)
+    replay = FSDPRouterReplay(2, 128, 8, 0, True)
+    plain = FSDPRouterReplay(2, 128, 8, 0, False)
     replay.install(model)
     plain.install(plain_model)
     for lengths in ([4, 3], [2], [5, 2, 3]):
-        ids, routes, mask = _nested_inputs(lengths)
+        ids, routes, mask = _nested_inputs(lengths, experts=128, topk=8)
         original = torch.randn(sum(lengths), 32)
         results = []
         for controller, blocks, use_checkpoint in ((replay, model, True), (plain, plain_model, False)):

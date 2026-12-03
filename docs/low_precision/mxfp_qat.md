@@ -1,5 +1,7 @@
 # MXFP QAT forward and backward operands
 
+Last updated: 12/03/2026.
+
 The MXFP Dense and packed MoE paths simulate each selected GEMM independently.
 They use the FSDP-Turbo MXFP8 idea of deriving each orientation from the same
 pre-QDQ source, but defer backward operand preparation until backward needs it.
@@ -88,11 +90,57 @@ The existing W4A8/MXFP4 recipe and MBS behavior remain in use. This follows
 FSDP-Turbo's independent-operand design; it does not reproduce Turbo's special
 W4A8 MXFP4-to-block-MXFP8 weight conversion or claim hardware GEMM bitwise parity.
 
+### Combining MBS with TFS or CX
+
+`mxfp4_mbs_enable: true` supports `mxfp4_scale_alg: standard`, `tfs`, and `cx`
+with `quant_backend: torch`. Each selected Dense or packed MoE GEMM applies its
+own layout and rotation, then the existing row-major 128-value MBS correction,
+then the selected 32-value block scale algorithm and QDQ, and finally inverse
+MBS correction. Padding and quantization-error masks keep their existing roles.
+The MBS correction still uses E2M1's representable maximum of 6; CX's 7.25 is
+only a threshold for selecting the block exponent, not a new payload limit or
+MBS correction target.
+
+In W4A8, this combination affects the weight operands of Fprop and Dgrad;
+Wgrad operands remain MXFP8. In W4A4, both operands of Fprop, Dgrad, and Wgrad
+use the combination. Error collection observes the result after inverse MBS
+correction against the corresponding pre-MBS operand.
+
+For Qwen3-30B-A3B, enable `qat.experts.enable` to include the packed expert
+gate/up/down projections alongside eligible Dense layers. For example:
+
+```yaml
+qat:
+  enable: true
+  mode: mxfp_w4a8
+  group_size: 32
+  quant_backend: torch
+  mxfp4_mbs_enable: true
+  mxfp4_scale_alg: cx  # Or tfs.
+  fake_quant_targets: [Fprop, Dgrad, Wgrad]
+  rotation_enable: true
+  rotation_targets: [Fprop, Dgrad, Wgrad]
+  experts:
+    enable: true
+```
+
+With rollout fake quantization enabled, verl forwards both settings to
+vLLM-Ascend. Update both repositories together so rollout accepts the combination.
+Rollout simulates Fprop only, retains its existing activation `rint` policy,
+and uses the configured rounding mode for weights. Use `rounding_mode: rint`
+when checking actor/rollout operand parity. Training convergence and NPU
+execution still need validation on the target server.
+Hash rounding is sensitive to input bits: small differences between the two
+rotation matmul layouts can change hash decisions, including with standard MBS.
+The MBS/scale combination does not guarantee bitwise parity across those layouts.
+
 Focused CPU regression command on a configured server:
 
 ```bash
 python -m pytest tests/utils/test_mxfp_quant_cpu.py \
-  tests/utils/test_mxfp_moe_cpu.py tests/utils/test_mxfp_probe_cpu.py -q
+  tests/utils/test_mxfp_moe_cpu.py tests/utils/test_mxfp_probe_cpu.py \
+  tests/utils/test_mxfp_qat_vllm_ascend.py \
+  tests/utils/test_fsdp_router_replay_on_cpu.py -q
 ```
 
 Coverage includes independent raw sources and numerical gradients, both values
