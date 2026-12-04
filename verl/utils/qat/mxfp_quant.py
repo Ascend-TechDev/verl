@@ -260,8 +260,11 @@ def _apply_mxfp4_mbs_correction(tensor: torch.Tensor) -> tuple[torch.Tensor, tor
     inverse_scale = MXFP4_MAX_NORM / safe_amax
     mantissa_mask = (1 << _MXFP4_MBS_MANTISSA_BITS) - 1
     mantissa = torch.bitwise_and(inverse_scale.contiguous().view(torch.int32).to(torch.int64), mantissa_mask)
-    top_mantissa = torch.bitwise_right_shift(mantissa, _MXFP4_MBS_MANTISSA_BITS - _MXFP4_MBS_CORRECTION_BITS).to(
-        torch.float32
+    # NPU right shift falls back to CPU and cannot run during graph capture.
+    # A 23-bit mantissa is exact in FP32, so floor division by this power of
+    # two extracts the same bits using device-supported floating-point ops.
+    top_mantissa = torch.floor(
+        mantissa.to(torch.float32) / (1 << (_MXFP4_MBS_MANTISSA_BITS - _MXFP4_MBS_CORRECTION_BITS))
     )
     correction = 1.0 + top_mantissa / (1 << _MXFP4_MBS_CORRECTION_BITS)
     correction = torch.where(torch.isfinite(amax) & (amax != 0), correction, torch.ones_like(correction))

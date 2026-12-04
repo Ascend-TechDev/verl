@@ -1,4 +1,5 @@
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -7,6 +8,7 @@ from torch.utils.checkpoint import checkpoint
 from verl.utils.qat.mxfp_linear import MXFPQATConfig, MXFPQATLinear
 from verl.utils.qat.mxfp_quant import (
     MXFPMode,
+    _apply_mxfp4_mbs_correction,
     dequantize_mxfp4,
     dequantize_mxfp8,
     fake_quantize,
@@ -124,6 +126,27 @@ def test_mxfp4_mbs_handles_partial_final_macroblock(scale_alg, rounding_mode, tr
 def test_mxfp4_mbs_preserves_zero_blocks(scale_alg):
     x = torch.zeros(2, 80)
     torch.testing.assert_close(fake_quantize(x, "mxfp4", mxfp4_mbs_enable=True, mxfp4_scale_alg=scale_alg), x)
+
+
+def test_mxfp4_mbs_correction_matches_bit_reference_without_npu_cpu_fallback():
+    # Exercise all correction bins and their immediate FP32 neighbours over
+    # several exponents, including subnormal/overflow inverse scales.
+    mantissas = torch.arange(256, dtype=torch.int32) * (1 << 15)
+    mantissas = (mantissas[:, None] + torch.tensor([-1, 0, 1], dtype=torch.int32)).flatten().clamp(0, (1 << 23) - 1)
+    exponents = torch.tensor([1, 64, 126, 127, 128, 190, 254], dtype=torch.int32)
+    amax = ((exponents[:, None] << 23) | mantissas).flatten().view(torch.float32)
+    amax = torch.cat((amax, torch.tensor([0.0, float("inf"), float("nan")])))
+    inverse_scale = 6.0 / torch.where(amax == 0, torch.ones_like(amax), amax)
+    expected = 1.0 + ((inverse_scale.view(torch.int32).to(torch.int64) & ((1 << 23) - 1)) >> 15).float() / 256
+    expected = torch.where(torch.isfinite(amax) & (amax != 0), expected, torch.ones_like(expected))
+    tensor = amax[:, None].expand(-1, 128)
+
+    # Ascend falls back to CPU for this operator, which breaks graph capture.
+    with patch("torch.bitwise_right_shift", side_effect=RuntimeError("unsupported on NPU during capture")):
+        corrected, correction = _apply_mxfp4_mbs_correction(tensor)
+
+    torch.testing.assert_close(correction, expected, rtol=0, atol=0)
+    torch.testing.assert_close(corrected, tensor * expected[:, None], rtol=0, atol=0, equal_nan=True)
 
 
 def test_rotation_is_seeded_and_orthogonal():
