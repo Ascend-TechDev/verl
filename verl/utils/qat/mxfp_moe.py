@@ -15,7 +15,7 @@ from dataclasses import replace
 import torch
 
 from verl.utils.qat.mxfp_debug import warn_once
-from verl.utils.qat.mxfp_linear import MXFPQATConfig
+from verl.utils.qat.mxfp_linear import MXFPQATConfig, _quantize_activation_residual
 from verl.utils.qat.mxfp_probe import quantize_with_probe
 from verl.utils.qat.mxfp_rotation import rotate_blocks
 
@@ -205,7 +205,7 @@ class _MXFPGroupedMatmul(torch.autograd.Function):
         # their gradient runs. save_for_backward lets checkpoint hooks release
         # retained tensors between forward and backward.
         ctx.save_for_backward(
-            x if need_weight_grad and _enabled(config, "wgrad") else None,
+            x if need_weight_grad and (_enabled(config, "wgrad") or config.activation_residual_bprop_enabled) else None,
             weight if need_input_grad and _enabled(config, "dgrad") else None,
             x_fprop.detach() if need_weight_grad and not _enabled(config, "wgrad") else None,
             weight_fprop.detach() if need_input_grad and not _enabled(config, "dgrad") else None,
@@ -224,7 +224,19 @@ class _MXFPGroupedMatmul(torch.autograd.Function):
             "fprop" in config.fake_quant_targets,
             config.rotation.enable and "fprop" in config.rotation.targets,
         )
-        return _call_grouped_matmul(x_fprop, weight_fprop, group_list, ctx.group_list_type)
+        output = _call_grouped_matmul(x_fprop, weight_fprop, group_list, ctx.group_list_type)
+        if config.activation_residual_fprop_enabled:
+            # Use the same coordinates and the same weight as the main branch,
+            # including when gate/up share an externally prepared activation.
+            values = x
+            if config.rotation.enable and "fprop" in config.rotation.targets:
+                values = rotate_blocks(values, config.rotation)
+            residual = _quantize_activation_residual(values - x_fprop, config)
+            correction = _call_grouped_matmul(residual, weight_fprop, group_list, ctx.group_list_type)
+            if config.activation_residual_fprop_alpha != 1.0:
+                correction = correction * config.activation_residual_fprop_alpha
+            output = output + correction
+        return output
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -299,6 +311,14 @@ class _MXFPGroupedMatmul(torch.autograd.Function):
             x_wgrad, grad_output_wgrad, wgrad_group_list, valid_token_indices = _pad_expert_rows(
                 x, grad_output, group_list, group_list_type, config.group_size
             )
+            if config.activation_residual_bprop_enabled:
+                # Preserve the padded original A in the same token-rotation
+                # coordinates as the main branch, before residual QDQ.
+                x_wgrad_reference = x_wgrad
+                if config.rotation.enable and "wgrad" in config.rotation.targets:
+                    x_wgrad_reference = (
+                        rotate_blocks(x_wgrad_reference.transpose(0, 1), config.rotation).transpose(0, 1).contiguous()
+                    )
             x_wgrad = _transform_tokens(
                 x_wgrad,
                 config,
@@ -319,16 +339,35 @@ class _MXFPGroupedMatmul(torch.autograd.Function):
         elif need_weight_grad:
             x_wgrad = x_fprop
             grad_output_wgrad = grad_output
+            if config.activation_residual_bprop_enabled:
+                x_wgrad_reference = x
+                if config.rotation.enable and "fprop" in config.rotation.targets:
+                    x_wgrad_reference = rotate_blocks(x_wgrad_reference, config.rotation)
 
         if need_weight_grad:
+            grad_output_wgrad = grad_output_wgrad.contiguous()
             dw = _call_grouped_matmul(
                 x_wgrad.transpose(0, 1),
-                grad_output_wgrad.contiguous(),
+                grad_output_wgrad,
                 wgrad_group_list,
                 group_list_type,
                 split_item=3,
                 group_type=2,
             )
+            if config.activation_residual_bprop_enabled:
+                # Wgrad reduces tokens, so quantize [features, tokens].
+                residual = _quantize_activation_residual((x_wgrad_reference - x_wgrad).transpose(0, 1), config)
+                correction = _call_grouped_matmul(
+                    residual,
+                    grad_output_wgrad,
+                    wgrad_group_list,
+                    group_list_type,
+                    split_item=3,
+                    group_type=2,
+                )
+                if config.activation_residual_bprop_alpha != 1.0:
+                    correction = correction * config.activation_residual_bprop_alpha
+                dw = dw + correction
             if not _enabled(config, "wgrad"):
                 # The fallback uses fprop-rotated activations; map dw back to raw weight coordinates.
                 dw = _inverse_input_rotation(dw, config, feature_dim=1)

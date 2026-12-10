@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 from typing import Any
 
 import torch
@@ -14,7 +16,7 @@ import torch.nn.functional as F
 
 from verl.utils.qat.mxfp_debug import warn_once
 from verl.utils.qat.mxfp_probe import quantize_with_probe
-from verl.utils.qat.mxfp_quant import MXFPMode, normalize_mxfp4_scale_alg, normalize_mxfp_mode
+from verl.utils.qat.mxfp_quant import MXFPMode, fake_quantize, normalize_mxfp4_scale_alg, normalize_mxfp_mode
 from verl.utils.qat.mxfp_rotation import RotationConfig, rotate_blocks
 
 _TARGETS = ("fprop", "wgrad", "dgrad")
@@ -48,6 +50,11 @@ def is_mxfp_mode(mode: str) -> bool:
     return str(mode).lower() in _MXFP_MODE_KEYS
 
 
+def validate_activation_residual_alpha(value: float, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or not 0 <= value <= 1:
+        raise ValueError(f"{name} must be a finite real number in [0, 1], got {value!r}")
+
+
 @dataclass(frozen=True)
 class MXFPQATConfig:
     mode: str = MXFPMode.W8A8.value
@@ -57,6 +64,10 @@ class MXFPQATConfig:
     mxfp4_scale_alg: str = "standard"
     mxfp4_mbs_enable: bool = False
     fake_quant_targets: tuple[str, ...] = ("fprop",)
+    activation_residual_fprop: bool = False
+    activation_residual_bprop: bool = False
+    activation_residual_fprop_alpha: float = 1.0
+    activation_residual_bprop_alpha: float = 1.0
     # Retained for config compatibility; backward operands are always prepared on demand.
     backward_reduction_axis_fake_quant: bool = True
     rotation_enable: bool = False
@@ -69,6 +80,8 @@ class MXFPQATConfig:
     probe_quant_error_use_high_precision: bool = True
 
     def __post_init__(self):
+        validate_activation_residual_alpha(self.activation_residual_fprop_alpha, "activation_residual_fprop_alpha")
+        validate_activation_residual_alpha(self.activation_residual_bprop_alpha, "activation_residual_bprop_alpha")
         mode = normalize_mxfp_mode(self.mode)
         object.__setattr__(self, "mode", mode.value)
         object.__setattr__(self, "quant_backend", str(self.quant_backend).lower())
@@ -88,6 +101,14 @@ class MXFPQATConfig:
         object.__setattr__(self, "rotation_targets", _normalize_targets(self.rotation_targets))
         if self.rotation_enable and self.rotation_block_size != self.group_size:
             raise ValueError("rotation_block_size must equal group_size")
+
+    @property
+    def activation_residual_fprop_enabled(self) -> bool:
+        return self.activation_residual_fprop and self.activation_residual_fprop_alpha > 0
+
+    @property
+    def activation_residual_bprop_enabled(self) -> bool:
+        return self.activation_residual_bprop and self.activation_residual_bprop_alpha > 0
 
     @property
     def weight_format(self) -> str:
@@ -150,6 +171,57 @@ def _prepare_wgrad_input(input: torch.Tensor, config: MXFPQATConfig) -> torch.Te
         return _target_tensor(input_2d.transpose(0, 1), config, "wgrad", config.activation_format, pad_rotation=True)
 
 
+def _prepare_wgrad_reference_input(
+    original_input: torch.Tensor, config: MXFPQATConfig, wgrad_enabled: bool
+) -> torch.Tensor:
+    """Map raw A to the selected Wgrad coordinates without quantizing it."""
+    values = original_input
+    if not wgrad_enabled and config.rotation.enable and "fprop" in config.rotation.targets:
+        values = rotate_blocks(values, config.rotation)
+    values_t = values.reshape(-1, values.shape[-1]).transpose(0, 1)
+    if wgrad_enabled and config.rotation.enable and "wgrad" in config.rotation.targets:
+        values_t = rotate_blocks(values_t, config.rotation, pad_to_block=True)
+    return values_t
+
+
+def _quantize_activation_residual(residual: torch.Tensor, config: MXFPQATConfig) -> torch.Tensor:
+    """QDQ with independent residual block scales along the last dimension.
+
+    Callers put the GEMM reduction axis last, after rotation/padding. Do not
+    rotate again or reuse A's scales. W4A8 uses MXFP8; W4A4 uses MXFP4.
+    """
+    return fake_quantize(
+        residual,
+        config.activation_format,
+        quant_backend=config.quant_backend,
+        rounding_mode=config.rounding_mode,
+        mxfp4_scale_alg=config.mxfp4_scale_alg,
+        mxfp4_mbs_enable=config.mxfp4_mbs_enable and config.activation_format == "mxfp4",
+    )
+
+
+def _add_fprop_activation_residual(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    quantized_input: torch.Tensor,
+    quantized_weight: torch.Tensor,
+    config: MXFPQATConfig,
+) -> torch.Tensor:
+    if not config.activation_residual_fprop_enabled:
+        return output
+    # This forward correction must not add an implicit weight-gradient path:
+    # dgrad/wgrad are controlled independently by the existing backward policy.
+    with torch.no_grad():
+        values = input
+        if config.rotation.enable and "fprop" in config.rotation.targets:
+            values = rotate_blocks(values, config.rotation)
+        residual = _quantize_activation_residual(values - quantized_input, config)
+        correction = F.linear(residual, quantized_weight)
+        if config.activation_residual_fprop_alpha != 1.0:
+            correction = correction * config.activation_residual_fprop_alpha
+    return output + correction
+
+
 class _MXFPLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, weight, bias, config, dgrad_enabled, wgrad_enabled):
@@ -164,13 +236,13 @@ class _MXFPLinear(torch.autograd.Function):
         # GEMM prepares its own rotation/MBS/QDQ from these original values.
         # Disabled backward targets retain the ordinary fprop STE behavior.
         ctx.save_for_backward(
-            input if need_weight_grad and wgrad_enabled else None,
+            input if need_weight_grad and (wgrad_enabled or config.activation_residual_bprop_enabled) else None,
             weight if need_input_grad and dgrad_enabled else None,
             values if need_weight_grad and not wgrad_enabled else None,
             weight_fprop if need_input_grad and not dgrad_enabled else None,
         )
         ctx.input_shape = input.shape
-        return F.linear(values, weight_fprop, bias)
+        return _add_fprop_activation_residual(F.linear(values, weight_fprop, bias), input, values, weight_fprop, config)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -246,6 +318,16 @@ class _MXFPLinear(torch.autograd.Function):
                 input_t = input_fprop.reshape(-1, input_fprop.shape[-1]).transpose(0, 1)
                 grad_output_t = grad_output_2d.transpose(0, 1)
             grad_weight = grad_output_t.matmul(input_t.transpose(0, 1))
+            if config.activation_residual_bprop_enabled:
+                # The enabled Wgrad path uses raw A independently of Fprop QDQ.
+                # Disabled Wgrad retains Fprop STE coordinates, including rotation.
+                reference_input_t = _prepare_wgrad_reference_input(input, config, ctx.wgrad_enabled)
+                residual_t = _quantize_activation_residual(reference_input_t - input_t, config)
+                # Reuse the exact main-branch G; do not compensate G or W.
+                correction = grad_output_t.matmul(residual_t.transpose(0, 1))
+                if config.activation_residual_bprop_alpha != 1.0:
+                    correction = correction * config.activation_residual_bprop_alpha
+                grad_weight = grad_weight + correction
             if not ctx.wgrad_enabled and config.rotation.enable and "fprop" in config.rotation.targets:
                 grad_weight = rotate_blocks(grad_weight, config.rotation, transpose=True)
 
@@ -296,7 +378,9 @@ class MXFPQATLinear(nn.Linear):
         if not self.fake_quant_enabled:
             return F.linear(input, self.weight, self.bias)
 
-        needs_custom_backward = config.rotation.enable and "fprop" in config.rotation.targets
+        needs_custom_backward = config.activation_residual_bprop_enabled or (
+            config.rotation.enable and "fprop" in config.rotation.targets
+        )
         needs_custom_backward = needs_custom_backward or any(
             target in config.fake_quant_targets or (config.rotation.enable and target in config.rotation.targets)
             for target in ("dgrad", "wgrad")
@@ -308,7 +392,7 @@ class MXFPQATLinear(nn.Linear):
         ):
             weight = _target_tensor(self.weight, config, "fprop", config.weight_format, probe_operand="weight")
             values = _target_tensor(input, config, "fprop", config.activation_format)
-            return F.linear(values, weight, self.bias)
+            return _add_fprop_activation_residual(F.linear(values, weight, self.bias), input, values, weight, config)
 
         dgrad_enabled = "dgrad" in config.fake_quant_targets or (
             config.rotation.enable and "dgrad" in config.rotation.targets

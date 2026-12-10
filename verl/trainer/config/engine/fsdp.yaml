@@ -130,6 +130,18 @@ qat:
   # Compatibility field; selected backward operands are always transformed on demand from pre-QDQ values.
   backward_reduction_axis_fake_quant: false
 
+  # Complete floating-point activation residual branch in forward (also sent to rollout).
+  activation_residual_fprop: false
+
+  # Independently compensate the saved input A in Wgrad using a full floating-point residual.
+  # Reuse the existing grad_output operand; do not compensate G, W, or Dgrad.
+  activation_residual_bprop: false
+
+  # Independent A residual blend coefficients in [0, 1]; switches above still gate them.
+  # 1.0 preserves full compensation; 0.5 adds half the second GEMM/GMM output.
+  activation_residual_fprop_alpha: 1.0
+  activation_residual_bprop_alpha: 1.0
+
   # Enable deterministic block-local rotation before the selected MXFP transforms.
   rotation_enable: false
 

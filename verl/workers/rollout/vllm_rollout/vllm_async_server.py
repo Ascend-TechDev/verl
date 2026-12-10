@@ -900,7 +900,8 @@ class vLLMHttpServer:
                 "MXFP rollout fake quant enabled on vLLM-Ascend high-precision path: mode=%s, "
                 "backend=%s, rounding=%s, mxfp4_scale_alg=%s, mxfp4_mbs=%s, "
                 "group_size=%s, fake_quant_targets=%s, rotation=%s, "
-                "rotation_targets=%s, rotation_block_size=%s, rotation_seed=%s",
+                "rotation_targets=%s, rotation_block_size=%s, rotation_seed=%s, activation_residual_fprop=%s "
+                "activation_residual_fprop_alpha=%s",
                 fake_quant_env["VLLM_ASCEND_QAT_FAKE_QUANT_MODE"],
                 fake_quant_env["VLLM_ASCEND_QAT_MXFP8_QUANT_BACKEND"],
                 fake_quant_env["VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE"],
@@ -912,6 +913,8 @@ class vLLMHttpServer:
                 fake_quant_env["VLLM_ASCEND_QAT_MXFP8_ROTATION_TARGETS"],
                 fake_quant_env["VLLM_ASCEND_QAT_MXFP8_ROTATION_BLOCK_SIZE"],
                 fake_quant_env["VLLM_ASCEND_QAT_MXFP8_ROTATION_SEED"],
+                fake_quant_env["VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP"],
+                fake_quant_env["VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA"],
             )
             hf_overrides["quantization_config"] = None
             if quantization is not None:

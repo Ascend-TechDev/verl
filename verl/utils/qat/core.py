@@ -44,6 +44,11 @@ class QATConfig(BaseConfig):
     mxfp4_mbs_enable: bool = False
     fake_quant_targets: list[str] = field(default_factory=lambda: ["Fprop"])
     backward_reduction_axis_fake_quant: bool = False
+    activation_residual_fprop: bool = False
+    # Compensate only the input A operand of Wgrad, using the same grad_output as the main path.
+    activation_residual_bprop: bool = False
+    activation_residual_fprop_alpha: float = 1.0
+    activation_residual_bprop_alpha: float = 1.0
     rotation_enable: bool = False
     rotation_targets: list[str] = field(default_factory=lambda: ["Fprop"])
     rotation_block_size: int = 32
@@ -144,6 +149,10 @@ def apply_qat(
             mxfp4_mbs_enable=config.mxfp4_mbs_enable,
             fake_quant_targets=config.fake_quant_targets,
             backward_reduction_axis_fake_quant=config.backward_reduction_axis_fake_quant,
+            activation_residual_fprop=config.activation_residual_fprop,
+            activation_residual_bprop=config.activation_residual_bprop,
+            activation_residual_fprop_alpha=config.activation_residual_fprop_alpha,
+            activation_residual_bprop_alpha=config.activation_residual_bprop_alpha,
             rotation_enable=config.rotation_enable,
             rotation_targets=config.rotation_targets,
             rotation_block_size=config.rotation_block_size,
@@ -192,10 +201,16 @@ def apply_qat(
                 config.mxfp4_scale_alg,
                 config.mxfp4_mbs_enable,
                 experts_enabled,
+                config.activation_residual_fprop,
+                config.activation_residual_bprop,
+                config.activation_residual_fprop_alpha,
+                config.activation_residual_bprop_alpha,
             ),
             "FSDP2 MXFP QAT configured: mode=%s dense_linear=%d moe_blocks=%d experts=%s "
             "fprop=%s dgrad=%s wgrad=%s rotation=%s rotation_targets=%s mxfp4_scale_alg=%s mxfp4_mbs=%s "
-            "backward_operands=on_demand backward_axis_cache_compat=%s",
+            "backward_operands=on_demand backward_axis_cache_compat=%s "
+            "activation_residual_fprop=%s activation_residual_bprop=%s "
+            "activation_residual_fprop_alpha=%s activation_residual_bprop_alpha=%s",
             mxfp_mode.value,
             len(modules_to_replace),
             moe_count,
@@ -208,6 +223,10 @@ def apply_qat(
             mxfp_config.mxfp4_scale_alg,
             mxfp_config.mxfp4_mbs_enable,
             mxfp_config.backward_reduction_axis_fake_quant,
+            mxfp_config.activation_residual_fprop,
+            mxfp_config.activation_residual_bprop,
+            mxfp_config.activation_residual_fprop_alpha,
+            mxfp_config.activation_residual_bprop_alpha,
         )
         return model
 

@@ -69,6 +69,10 @@ actor_rollout_ref:
         fake_quant_targets:
         - Fprop
         backward_reduction_axis_fake_quant: false
+        activation_residual_fprop: false
+        activation_residual_bprop: false
+        activation_residual_fprop_alpha: 1.0
+        activation_residual_bprop_alpha: 1.0
         rotation_enable: false
         rotation_targets:
         - Fprop
@@ -269,6 +273,10 @@ actor_rollout_ref:
         fake_quant_targets:
         - Fprop
         backward_reduction_axis_fake_quant: false
+        activation_residual_fprop: false
+        activation_residual_bprop: false
+        activation_residual_fprop_alpha: 1.0
+        activation_residual_bprop_alpha: 1.0
         rotation_enable: false
         rotation_targets:
         - Fprop
@@ -568,6 +576,7 @@ critic:
       mode: disabled
       record_file: null
       replay_file: null
+      debug_native_compare: false
     dtype: bfloat16
     qat:
       _target_: verl.workers.config.QATEngineConfig
@@ -587,6 +596,10 @@ critic:
       fake_quant_targets:
       - Fprop
       backward_reduction_axis_fake_quant: false
+      activation_residual_fprop: false
+      activation_residual_bprop: false
+      activation_residual_fprop_alpha: 1.0
+      activation_residual_bprop_alpha: 1.0
       rotation_enable: false
       rotation_targets:
       - Fprop
