@@ -114,6 +114,7 @@ class MXFPQuantErrorProbe:
         valid_shape: tuple[int, ...] | None = None,
         valid_indices: torch.Tensor | None = None,
         indices_dim: int = 0,
+        quantization: dict[str, Any] | None = None,
     ) -> bool:
         with self._lock:
             step = self._active_step
@@ -173,6 +174,7 @@ class MXFPQuantErrorProbe:
         )
         layer_match = _LAYER_PATTERN.search(layer_name)
         common_record = {
+            "quantization": dict(quantization or {}),
             "step": step,
             "layer": int(layer_match.group(1)) if layer_match else -1,
             "layer_name": layer_name or "<unknown>",
@@ -262,6 +264,8 @@ class MXFPQuantErrorProbe:
             "target": record["target"],
             "operand": record["operand"],
             "count": count,
+            "quantization": record.get("quantization", {}),
+            "mse": sq_sum / count if count else 0.0,
             "mae": record["_abs_sum"] / count if count else 0.0,
             "relative_abs": record["_relative_abs_sum"] / count if count else 0.0,
             "rmse": (sq_sum / count) ** 0.5 if count else 0.0,
@@ -362,6 +366,7 @@ def quantize_with_probe(
                 quant_backend=config.quant_backend,
                 rounding_mode=config.rounding_mode,
                 mxfp4_scale_alg=getattr(config, "mxfp4_scale_alg", "standard"),
+                mxfp4_scale_metric=getattr(config, "mxfp4_scale_metric", "mse"),
                 mxfp4_mbs_enable=getattr(config, "mxfp4_mbs_enable", False) and fmt == "mxfp4",
             )
     else:
@@ -371,6 +376,7 @@ def quantize_with_probe(
             quant_backend=config.quant_backend,
             rounding_mode=config.rounding_mode,
             mxfp4_scale_alg=getattr(config, "mxfp4_scale_alg", "standard"),
+            mxfp4_scale_metric=getattr(config, "mxfp4_scale_metric", "mse"),
             mxfp4_mbs_enable=getattr(config, "mxfp4_mbs_enable", False) and fmt == "mxfp4",
         )
     if record_names:
@@ -384,6 +390,12 @@ def quantize_with_probe(
             valid_shape=valid_shape,
             valid_indices=valid_indices,
             indices_dim=indices_dim,
+            quantization={
+                "format": fmt,
+                "scale_alg": getattr(config, "mxfp4_scale_alg", "standard"),
+                "scale_metric": getattr(config, "mxfp4_scale_metric", "mse"),
+                "metric_active": fmt == "mxfp4" and getattr(config, "mxfp4_scale_alg", "standard") == "fouroversix",
+            },
         )
     if high_precision:
         return tensor

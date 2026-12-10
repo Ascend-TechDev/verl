@@ -10,6 +10,7 @@ operator boundary instead of replacing expert ``Linear`` modules.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
 import torch
@@ -22,6 +23,18 @@ from verl.utils.qat.mxfp_rotation import rotate_blocks
 
 def _enabled(config: MXFPQATConfig, target: str) -> bool:
     return target in config.fake_quant_targets or (config.rotation.enable and target in config.rotation.targets)
+
+
+def observe_mxfp_moe_input(module, projection, inputs, weight, counts) -> None:
+    """Notify a model-scoped offline observer before QDQ/GMM.
+
+    Weight uses the native [E,K,N] layout and counts describe the already-fixed
+    dispatch. No observer is installed in normal training/rollout. The callback
+    must not mutate inputs, weights, counts, routing or model state.
+    """
+    observer = getattr(module, "_mxfp4_input_observer", None)
+    if observer is not None:
+        observer(projection, inputs, weight, counts)
 
 
 def _transform_feature(
@@ -363,15 +376,20 @@ def _is_moe_block(module: torch.nn.Module) -> bool:
     return hasattr(module, "experts") and hasattr(module, "gate") and not isinstance(module, torch.nn.Linear)
 
 
-def attach_mxfp_expert_qat(model: torch.nn.Module, config: MXFPQATConfig) -> int:
+def attach_mxfp_expert_qat(
+    model: torch.nn.Module, config: MXFPQATConfig, *, is_ignored: Callable[[str], bool] | None = None
+) -> int:
     """Attach one immutable QAT config to every packed MoE block."""
-    count = 0
-    for name, module in model.named_modules():
-        if _is_moe_block(module):
-            module._mxfp_expert_qat_config = config
-            module._mxfp_expert_qat_runtime_config = replace(config, layer_name=name)
-            count += 1
-    return count
+    blocks = [(name, module) for name, module in model.named_modules() if _is_moe_block(module)]
+    if config.mxfp4_scale_alg == "fouroversix" and is_ignored is not None:
+        for name, _ in blocks:
+            expert_name = f"{name}.experts" if name else "experts"
+            if is_ignored(name) or is_ignored(expert_name):
+                raise ValueError("FourOverSix packed MoE ignore/fallback coverage is unsupported; use fixed targets")
+    for name, module in blocks:
+        module._mxfp_expert_qat_config = config
+        module._mxfp_expert_qat_runtime_config = replace(config, layer_name=name)
+    return len(blocks)
 
 
 def get_mxfp_expert_qat_config(module: torch.nn.Module) -> MXFPQATConfig | None:

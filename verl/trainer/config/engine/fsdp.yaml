@@ -120,6 +120,8 @@ qat:
 
   # MXFP4 shared-scale algorithm: standard (current OCP behavior), tfs, or cx.
   mxfp4_scale_alg: "standard"
+  # FourOverSix block error metric: mse or mae; inactive for other scale algorithms.
+  mxfp4_scale_metric: "mse"
 
   # Apply Macro-block Scaling (MBS) with a shared correction per 128-value macroblock.
   mxfp4_mbs_enable: false

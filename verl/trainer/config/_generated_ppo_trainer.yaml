@@ -65,6 +65,7 @@ actor_rollout_ref:
         quant_backend: npu
         rounding_mode: rint
         mxfp4_scale_alg: standard
+        mxfp4_scale_metric: mse
         mxfp4_mbs_enable: false
         fake_quant_targets:
         - Fprop
@@ -265,6 +266,7 @@ actor_rollout_ref:
         quant_backend: npu
         rounding_mode: rint
         mxfp4_scale_alg: standard
+        mxfp4_scale_metric: mse
         mxfp4_mbs_enable: false
         fake_quant_targets:
         - Fprop
@@ -568,6 +570,7 @@ critic:
       mode: disabled
       record_file: null
       replay_file: null
+      debug_native_compare: false
     dtype: bfloat16
     qat:
       _target_: verl.workers.config.QATEngineConfig
@@ -583,6 +586,7 @@ critic:
       quant_backend: npu
       rounding_mode: rint
       mxfp4_scale_alg: standard
+      mxfp4_scale_metric: mse
       mxfp4_mbs_enable: false
       fake_quant_targets:
       - Fprop
