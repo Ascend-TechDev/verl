@@ -80,8 +80,6 @@ class MXFPQATConfig:
             raise ValueError("MXFP4 QAT requires quant_backend='torch'")
         if self.mxfp4_mbs_enable and mode not in (MXFPMode.W4A8, MXFPMode.W4A4):
             raise ValueError("MXFP4 MBS requires an MXFP4 QAT mode")
-        if self.mxfp4_mbs_enable and self.mxfp4_scale_alg != "standard":
-            raise ValueError("MXFP4 MBS currently requires mxfp4_scale_alg='standard'")
         if self.quant_backend not in ("torch", "npu"):
             raise ValueError(f"Unsupported MXFP quant backend {self.quant_backend!r}")
         object.__setattr__(self, "fake_quant_targets", _normalize_targets(self.fake_quant_targets))
